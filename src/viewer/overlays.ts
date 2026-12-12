@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getLocalTangentBasis } from '../sim-core/math/geodesicGrid';
 import {
   BoundaryTypeId,
   type GeodesicGrid,
@@ -226,5 +227,43 @@ export function buildPlateMotionArrows(
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   const mat = new THREE.LineBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.72 });
+  return new THREE.LineSegments(geo, mat);
+}
+
+export function buildWindArrows(
+  grid: GeodesicGrid,
+  state: PlanetGridState,
+  exaggeration: number,
+): THREE.LineSegments {
+  const positions: number[] = [];
+  const scale = exaggeration / (grid.radiusKm * 1000);
+  const stride = Math.max(1, Math.floor(grid.cellCount / 550));
+
+  for (let i = 0; i < grid.cellCount; i += stride) {
+    const we = state.windEast[i];
+    const wn = state.windNorth[i];
+    const speed = Math.hypot(we, wn);
+    if (speed < 0.08) continue;
+
+    const { east, north } = getLocalTangentBasis(grid.nx[i], grid.ny[i], grid.nz[i]);
+    const wx = east[0] * we + north[0] * wn;
+    const wy = east[1] * we + north[1] * wn;
+    const wz = east[2] * we + north[2] * wn;
+
+    const elev = Math.max(0, state.bedrockMeters[i] + state.sedimentMeters[i]);
+    const r = 1.0 + elev * scale + 0.01;
+    const sx = grid.nx[i] * r;
+    const sy = grid.ny[i] * r;
+    const sz = grid.nz[i] * r;
+    const len = Math.min(0.055, 0.02 + speed * 0.03);
+    const tx = sx + (wx / speed) * len;
+    const ty = sy + (wy / speed) * len;
+    const tz = sz + (wz / speed) * len;
+    positions.push(sx, sy, sz, tx, ty, tz);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  const mat = new THREE.LineBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.72 });
   return new THREE.LineSegments(geo, mat);
 }

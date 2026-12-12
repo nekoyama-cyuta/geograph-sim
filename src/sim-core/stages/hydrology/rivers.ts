@@ -76,6 +76,7 @@ export function computeHydrology(
   grid: GeodesicGrid,
   state: PlanetGridState,
   _profile: WorldviewProfile,
+  extractRivers = true,
 ): PriorityFloodResult {
   const { cellCount, neighborOffsets, neighborIndices, edgeLengthsKm, cellAreasKm2 } = grid;
   const pf = runPriorityFlood(grid, state);
@@ -132,7 +133,9 @@ export function computeHydrology(
     }
   }
 
-  state.rivers = extractMajorRivers(grid, state, receiver);
+  if (extractRivers) {
+    state.rivers = extractMajorRivers(grid, state, receiver);
+  }
   return pf;
 }
 

@@ -1,11 +1,9 @@
 import { createRng } from '../math/prng';
-import { atmosphereStage } from '../stages/climate/atmosphere';
-import { temperatureStage } from '../stages/climate/temperature';
+import { geologicalEpochStage } from '../stages/geology/epochLoop';
 import { isostasyStage } from '../stages/geology/isostasy';
 import { lithologyStage } from '../stages/geology/lithology';
 import { platePartitionStage } from '../stages/geology/plates';
 import { tectonicsStressStage } from '../stages/geology/tectonics';
-import { hydrologyStage } from '../stages/hydrology/rivers';
 import {
   createEmptyPlanetState,
   type GeodesicGrid,
@@ -44,9 +42,7 @@ export function buildDefaultStages(): SimulationStage<PlanetGridState>[] {
     tectonicsStressStage,
     lithologyStage,
     isostasyStage,
-    temperatureStage,
-    atmosphereStage,
-    hydrologyStage,
+    geologicalEpochStage,
   ];
 }
 

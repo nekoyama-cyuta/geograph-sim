@@ -3,8 +3,10 @@ import { getGeodesicGrid } from '../sim-core/math/geodesicGrid';
 import { standardFantasyProfile } from '../sim-core/worldview/standardFantasy';
 import type { GeodesicGrid, PlanetGridState } from '../sim-core/worldview/types';
 import { PlanetScene } from '../viewer/PlanetScene';
+import { buildRiverLinesGroup } from '../viewer/RiverLines';
 import {
   buildPlateMotionArrows,
+  buildWindArrows,
   computeOverlayColors,
   OVERLAY_LABELS,
   type OverlayMode,
@@ -157,8 +159,13 @@ export class AppShell {
     this.scene.setOceanVisible(this.overlayMode === 'normal' || this.overlayMode === 'elevation');
 
     const extras: THREE.Object3D[] = [];
+    const exag = this.scene.getExaggeration();
     if (this.overlayMode === 'plates') {
-      extras.push(buildPlateMotionArrows(this.currentGrid, this.currentState, this.scene.getExaggeration()));
+      extras.push(buildPlateMotionArrows(this.currentGrid, this.currentState, exag));
+    } else if (this.overlayMode === 'precipitation') {
+      extras.push(buildWindArrows(this.currentGrid, this.currentState, exag));
+    } else if (this.overlayMode === 'normal' || this.overlayMode === 'hydrology') {
+      extras.push(buildRiverLinesGroup(this.currentGrid, this.currentState, exag));
     }
     this.scene.setExtraObjects(extras);
   }
