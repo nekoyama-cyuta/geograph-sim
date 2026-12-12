@@ -5,6 +5,7 @@ import { isostasyStage } from '../stages/geology/isostasy';
 import { lithologyStage } from '../stages/geology/lithology';
 import { platePartitionStage } from '../stages/geology/plates';
 import { tectonicsStressStage } from '../stages/geology/tectonics';
+import { hydrologyStage } from '../stages/hydrology/rivers';
 import {
   createEmptyPlanetState,
   type GeodesicGrid,
@@ -45,6 +46,7 @@ export function buildDefaultStages(): SimulationStage<PlanetGridState>[] {
     isostasyStage,
     temperatureStage,
     atmosphereStage,
+    hydrologyStage,
   ];
 }
 
