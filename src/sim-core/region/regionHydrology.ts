@@ -1,3 +1,4 @@
+import { createSphericalNoise } from '../math/sphericalNoise';
 import type { WorldviewProfile } from '../worldview/types';
 import type { RegionWorkGrid } from './types';
 
@@ -136,18 +137,15 @@ export function computeRegionHydrology(
     heap.push(lowestElev, lowestIdx);
   }
 
-  const EPS = 0.02; // 2cm strict increment safely representable in Float32
+  const EPS = 0.025; // Base strict increment safely representable in Float32
+  // Coherent 3D spherical meander resistance field breaks square Chebyshev rings in flat depressions
+  // into curved Euclidean meandering drainage paths without sacrificing strict downhill topology.
+  const meanderNoise = createSphericalNoise(`${work.seed}:l1-flat-meander`);
+  const fMeander = 260 * Math.max(0.25, work.radiusKm / 6371);
+  const { nx, ny, nz } = work;
 
-  // Barnes (2014) PitQueue FIFO: pop from pitQueue only while its elevation <= heap.minKey()
-  const pitQueue = new Int32Array(cellCount);
-  let pitHead = 0;
-  let pitTail = 0;
-
-  while (pitHead < pitTail || heap.size > 0) {
-    const usePit =
-      pitHead < pitTail &&
-      (heap.size === 0 || drainageElev[pitQueue[pitHead]] <= heap.minKey());
-    const u = usePit ? pitQueue[pitHead++] : heap.pop();
+  while (heap.size > 0) {
+    const u = heap.pop();
     const elevU = drainageElev[u];
     const spillU = spillSurface[u];
     const ur = (u / N) | 0;
@@ -164,11 +162,14 @@ export function computeRegionHydrology(
 
       const rv = rawElev[v];
       if (rv <= elevU) {
-        const raised = elevU + EPS;
+        // Weighted Euclidean + coherent meandering step via min-heap produces curved lowland rivers
+        const mVal = 0.5 + 0.5 * meanderNoise.sample3D(nx[v] * fMeander, ny[v] * fMeander, nz[v] * fMeander);
+        const stepInc = EPS * DIST_MULT[d] * (0.28 + 1.44 * mVal * mVal);
+        const raised = elevU + stepInc;
         drainageElev[v] = raised;
         fillDepth[v] = Math.max(0, spillU - rv);
         spillSurface[v] = spillU;
-        pitQueue[pitTail++] = v;
+        heap.push(raised, v);
       } else {
         drainageElev[v] = rv;
         fillDepth[v] = 0;

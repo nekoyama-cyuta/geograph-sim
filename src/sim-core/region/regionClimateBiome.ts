@@ -1,3 +1,4 @@
+import { createSphericalNoise } from '../math/sphericalNoise';
 import {
   BiomeId,
   type BiomeRuleDefinition,
@@ -74,8 +75,13 @@ export function computeRegionClimateAndBiomes(
     elev[i] = bedrockMeters[i] + sedimentMeters[i];
   }
 
-  // 1. Local elevation lapse temperature & directional windward/leeward orographic precipitation modulation
+  // 1. Local elevation lapse temperature, continuous orographic rain shadow, and microclimate/riparian modulation
   const sampleDistCells = Math.max(3, Math.round(10 / Math.max(0.25, cellSizeKm)));
+  const microNoise = createSphericalNoise(`${work.seed}:l1-microclimate`);
+  const fMicro1 = 110 * Math.max(0.25, work.radiusKm / 6371);
+  const fMicro2 = 310 * Math.max(0.25, work.radiusKm / 6371);
+  const fMicro3 = 720 * Math.max(0.25, work.radiusKm / 6371);
+  const { nx, ny, nz } = work;
 
   for (let r = 0; r < N; r++) {
     const rowOff = r * N;
@@ -84,16 +90,21 @@ export function computeRegionClimateAndBiomes(
       const h = elev[idx];
       const hPos = h > 0 ? h : 0;
       const basePos = baselineL0Elev[idx] > 0 ? baselineL0Elev[idx] : 0;
-      tempC[idx] = baselineL0TempC[idx] - ((hPos - basePos) / 1000) * lapse;
 
-      // Local orographic precipitation modulation along prevailing wind vector
+      const micro =
+        microNoise.sample3D(nx[idx] * fMicro1, ny[idx] * fMicro1, nz[idx] * fMicro1) * 0.55 +
+        microNoise.sample3D(nx[idx] * fMicro2, ny[idx] * fMicro2, nz[idx] * fMicro2) * 0.30 +
+        microNoise.sample3D(nx[idx] * fMicro3, ny[idx] * fMicro3, nz[idx] * fMicro3) * 0.15;
+
+      tempC[idx] = baselineL0TempC[idx] - ((hPos - basePos) / 1000) * lapse + micro * 1.4;
+
+      // Continuous local orographic precipitation modulation along prevailing wind vector (no hard dead-zone)
       const we = windEast[idx];
       const wn = windNorth[idx];
       const wLen = Math.hypot(we, wn);
       let mod = 1.0;
 
       if (h > 0 && wLen > 0.05) {
-        // Row increases southward (-north), col increases eastward (+east)
         const stepC = -(we / wLen) * sampleDistCells;
         const stepR = (wn / wLen) * sampleDistCells;
         const upC1 = Math.max(0, Math.min(N - 1, Math.round(c + stepC * 0.5)));
@@ -105,17 +116,17 @@ export function computeRegionClimateAndBiomes(
         const upH2 = Math.max(0, elev[upR2 * N + upC2]);
         const upwindMax = Math.max(upH1, upH2);
         const climb = hPos - upH1;
+        const leeDrop = Math.max(0, upwindMax - hPos);
 
-        if (climb > 40) {
-          // Windward slope ascent -> enhanced local orographic precipitation
-          mod = 1.0 + Math.min(0.45, (climb / 900) * 0.45);
-        } else if (upwindMax > hPos + 150) {
-          // Leeward rain shadow behind local ridge
-          mod = 1.0 - Math.min(0.42, ((upwindMax - hPos) / 1200) * 0.42);
-        }
+        const windwardBoost = Math.tanh(Math.max(0, climb) / 300) * 0.48;
+        const leewardDry = Math.tanh(leeDrop / 440) * 0.42;
+        mod = Math.max(0.42, 1.0 + windwardBoost - leewardDry);
       }
 
-      const p = baselineL0Precip[idx] * mod;
+      // Riparian/lake moisture enrichment + local relief/microclimate variation so biomes follow terrain organically
+      const riparianBonus = h > 0 ? Math.max(0, soilMoisture[idx] - 0.42) * 210 : 0;
+      const reliefRainBonus = h > 0 ? Math.tanh((hPos - basePos) / 380) * 115 : 0;
+      const p = baselineL0Precip[idx] * mod * (1 + micro * 0.34) + riparianBonus + reliefRainBonus;
       precipMmYr[idx] = Number.isFinite(p) ? Math.max(0, Math.min(6000, p)) : 0;
     }
   }

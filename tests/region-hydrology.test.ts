@@ -147,4 +147,41 @@ describe('L1 2D Priority-Flood, Inland Lakes, and D8 Flow Accumulation', () => {
     expect(topoViolations).toBe(0);
     expect(totalOutletFlow).toBeCloseTo(totalInputRunoff, 0);
   });
+
+  it('produces naturally meandering drainage across a flat depression rather than a 0/45/90-degree ruler line', () => {
+    const grid = getGeodesicGrid(3, 6371);
+    const planet = createEmptyPlanetState(grid.cellCount);
+    planet.bedrockMeters.fill(200);
+    planet.precipMmYr.fill(1000);
+    const work = projectPlanetToRegionWorkGrid(grid, planet, {
+      centerCellIndex: 0, centerLat: 0.2, centerLon: 0.3, spanKm: 256, resolution: 64, haloCells: 8, seed: 'meander-flat',
+    });
+
+    const N = work.paddedSize;
+    const midR = Math.floor(N / 2);
+    // Flat interior basin (200m) surrounded by 500m walls, with one outlet at east middle row
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const idx = r * N + c;
+        const isEdge = r === 0 || r === N - 1 || c === 0 || c === N - 1;
+        work.bedrockMeters[idx] = isEdge ? (c === N - 1 && r === midR ? 195 : 500) : 200;
+        work.precipMmYr[idx] = 1000;
+      }
+    }
+
+    const hydro = computeRegionHydrology(work, standardFantasyProfile);
+
+    // Trace the river path starting from western middle interior (midR, 4) to the eastern outlet
+    let cur = midR * N + 4;
+    const rows: number[] = [];
+    let guard = 0;
+    while (cur >= 0 && guard++ < N * 4) {
+      const r = (cur / N) | 0;
+      rows.push(r);
+      cur = hydro.receiver[cur];
+    }
+    const rowSpan = Math.max(...rows) - Math.min(...rows);
+    // A ruler-straight horizontal D8 line has rowSpan === 0; meandering flow deviates by >= 3 cells
+    expect(rowSpan).toBeGreaterThanOrEqual(3);
+  });
 });

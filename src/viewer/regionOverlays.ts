@@ -94,12 +94,56 @@ export function computeRegionOverlayColors(
   mode: RegionOverlayMode,
 ): Float32Array {
   const n = state.cellCount;
+  const W = state.width;
+  const H = state.height;
   const out = new Float32Array(n * 3);
 
   const rockRgb = new Map<number, [number, number, number]>();
   for (const r of profile.lithology) rockRgb.set(r.id, hexToRgb01(r.colorHex));
   const biomeRgb = new Map<number, [number, number, number]>();
   for (const b of profile.biomes) biomeRgb.set(b.id, hexToRgb01(b.colorHex));
+
+  // Precompute continuous river mask bridging diagonal D8 steps across shared cardinal vertices
+  // so 1-cell diagonal rivers never appear dashed/ladder-like on PlaneGeometry triangles.
+  let riverMask: Float32Array | null = null;
+  if (mode === 'normal' || mode === 'hydrology') {
+    riverMask = new Float32Array(n);
+    const minFlow = mode === 'hydrology' ? 350 : 520;
+    const logMin = Math.log10(minFlow);
+    for (let i = 0; i < n; i++) {
+      const e = state.bedrockMeters[i] + state.sedimentMeters[i];
+      if (e > 0 && state.isLake[i] === 0 && state.flowAccum[i] >= minFlow) {
+        riverMask[i] = Math.min(1, 0.38 + ((Math.log10(state.flowAccum[i]) - logMin) / 2.0) * 0.62);
+      }
+    }
+    // Bridge diagonal pairs (r,c)-(r+1,c+1) and (r,c+1)-(r+1,c) onto the lower shared cardinal neighbor
+    for (let r = 0; r < H - 1; r++) {
+      const rowOff = r * W;
+      const nextOff = rowOff + W;
+      for (let c = 0; c < W - 1; c++) {
+        const i00 = rowOff + c;
+        const i10 = i00 + 1;
+        const i01 = nextOff + c;
+        const i11 = i01 + 1;
+        const m00 = riverMask[i00];
+        const m11 = riverMask[i11];
+        if (m00 > 0 && m11 > 0 && riverMask[i10] === 0 && riverMask[i01] === 0) {
+          const e10 = state.bedrockMeters[i10] + state.sedimentMeters[i10];
+          const e01 = state.bedrockMeters[i01] + state.sedimentMeters[i01];
+          const bridgeIdx = e10 <= e01 ? i10 : i01;
+          riverMask[bridgeIdx] = Math.max(riverMask[bridgeIdx], Math.min(m00, m11) * 0.85);
+        }
+        const m10 = riverMask[i10];
+        const m01 = riverMask[i01];
+        if (m10 > 0 && m01 > 0 && riverMask[i00] === 0 && riverMask[i11] === 0) {
+          const e00 = state.bedrockMeters[i00] + state.sedimentMeters[i00];
+          const e11 = state.bedrockMeters[i11] + state.sedimentMeters[i11];
+          const bridgeIdx = e00 <= e11 ? i00 : i11;
+          riverMask[bridgeIdx] = Math.max(riverMask[bridgeIdx], Math.min(m10, m01) * 0.85);
+        }
+      }
+    }
+  }
 
   for (let i = 0; i < n; i++) {
     const elev = state.bedrockMeters[i] + state.sedimentMeters[i];
@@ -128,8 +172,7 @@ export function computeRegionOverlayColors(
       } else if (state.isLake[i] === 1) {
         rgb = [0.16, 0.68, 0.95];
       } else {
-        const flow = state.flowAccum[i];
-        const riverT = flow >= 350 ? Math.min(1, (Math.log10(flow) - 2.54) / 2.2) : 0;
+        const riverT = riverMask ? riverMask[i] : 0;
         if (riverT > 0.05) {
           rgb = lerpRgb([0.16, 0.52, 0.72], [0.45, 0.88, 1.0], riverT);
         } else {
@@ -138,7 +181,7 @@ export function computeRegionOverlayColors(
         }
       }
     } else {
-      // 'normal': Biome + bathymetry + steep rock exposure + alluvial sediment tint + rivers/lakes
+      // 'normal': Biome + bathymetry + steep rock exposure + snow + continuous bridged rivers/lakes
       if (elev <= 0) {
         const depthT = Math.min(1, Math.max(0, -elev / 3500));
         rgb = lerpRgb([0.15, 0.48, 0.68], [0.03, 0.11, 0.28], Math.pow(depthT, 0.65));
@@ -161,11 +204,10 @@ export function computeRegionOverlayColors(
           base = lerpRgb(base, [0.93, 0.96, 0.99], snowT);
         }
 
-        // Visible blue-cyan river channels carved into the terrain
-        const flow = state.flowAccum[i];
-        if (flow >= 550) {
-          const riverBlend = Math.min(0.92, 0.35 + ((Math.log10(flow) - 2.74) / 2.1) * 0.57);
-          base = lerpRgb(base, [0.18, 0.62, 0.86], riverBlend);
+        // Continuous blue-cyan river channels carved into the terrain
+        const riverBlend = riverMask ? riverMask[i] : 0;
+        if (riverBlend > 0.05) {
+          base = lerpRgb(base, [0.18, 0.62, 0.86], riverBlend * 0.92);
         }
 
         rgb = base;
@@ -175,6 +217,40 @@ export function computeRegionOverlayColors(
     out[i * 3] = rgb[0];
     out[i * 3 + 1] = rgb[1];
     out[i * 3 + 2] = rgb[2];
+  }
+
+  // Subtle 1-pass land biome color feathering in 'normal' mode softens harsh 1-pixel categorical edges
+  if (mode === 'normal' && W > 4 && H > 4) {
+    const smoothed = new Float32Array(out);
+    for (let r = 1; r < H - 1; r++) {
+      const rowOff = r * W;
+      for (let c = 1; c < W - 1; c++) {
+        const idx = rowOff + c;
+        const elev = state.bedrockMeters[idx] + state.sedimentMeters[idx];
+        if (elev <= 0 || state.isLake[idx] === 1 || (riverMask && riverMask[idx] > 0.1)) continue;
+        // Blend 60% center + 40% land-only 4-neighbors so coastlines, lakes, and rivers stay sharp
+        let sr = out[idx * 3] * 1.5;
+        let sg = out[idx * 3 + 1] * 1.5;
+        let sb = out[idx * 3 + 2] * 1.5;
+        let wSum = 1.5;
+        const n0 = idx - W, n1 = idx + W, n2 = idx - 1, n3 = idx + 1;
+        const nbs = [n0, n1, n2, n3];
+        for (let k = 0; k < 4; k++) {
+          const nb = nbs[k];
+          const ne = state.bedrockMeters[nb] + state.sedimentMeters[nb];
+          if (ne > 0 && state.isLake[nb] === 0 && (!riverMask || riverMask[nb] <= 0.1)) {
+            sr += out[nb * 3] * 0.25;
+            sg += out[nb * 3 + 1] * 0.25;
+            sb += out[nb * 3 + 2] * 0.25;
+            wSum += 0.25;
+          }
+        }
+        smoothed[idx * 3] = sr / wSum;
+        smoothed[idx * 3 + 1] = sg / wSum;
+        smoothed[idx * 3 + 2] = sb / wSum;
+      }
+    }
+    return smoothed;
   }
 
   return out;

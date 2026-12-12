@@ -151,4 +151,45 @@ describe('L0 -> L1 Spherical Projection and Barycentric Interpolation', () => {
     expect(maxErr).toBeLessThan(8);
     expect(elapsedMs).toBeLessThan(800);
   });
+
+  it('breaks up straight 60km L0 triangle precipitation iso-contours via spherical domain warp', () => {
+    const grid = getGeodesicGrid(5, 6371);
+    const planet = createEmptyPlanetState(grid.cellCount);
+    for (let i = 0; i < grid.cellCount; i++) {
+      planet.bedrockMeters[i] = 400;
+      planet.hardness[i] = 0.5;
+      // Purely linear E-W precipitation gradient (lon = 0 is the 350mm iso-contour)
+      planet.precipMmYr[i] = Math.max(0, 350 + grid.lon[i] * 3500);
+    }
+
+    const work = projectPlanetToRegionWorkGrid(grid, planet, {
+      centerCellIndex: 0,
+      centerLat: 0,
+      centerLon: 0,
+      spanKm: 512,
+      resolution: 64,
+      haloCells: 8,
+      seed: 'warp-contour-1',
+    });
+
+    // Find the column where precip crosses 350mm on each interior row
+    const P = work.paddedSize;
+    const crossCols: number[] = [];
+    for (let r = 8; r < P - 8; r++) {
+      let bestC = -1;
+      let bestDiff = Infinity;
+      for (let c = 8; c < P - 8; c++) {
+        const diff = Math.abs(work.precipMmYr[r * P + c] - 350);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestC = c;
+        }
+      }
+      if (bestC >= 0) crossCols.push(bestC);
+    }
+    const minC = Math.min(...crossCols);
+    const maxC = Math.max(...crossCols);
+    // An unwarped triangle plane gives maxC - minC <= 1; organic warp should bend by >= 3 cells (~24km)
+    expect(maxC - minC).toBeGreaterThanOrEqual(3);
+  });
 });

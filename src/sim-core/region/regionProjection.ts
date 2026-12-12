@@ -262,7 +262,51 @@ export function projectPlanetToRegionWorkGrid(
   const G = index.gridSize;
   const halfCenterIdx = (paddedSize - 1) * 0.5;
   const weights: [number, number, number] = [1, 0, 0];
+  const climateWeights: [number, number, number] = [1, 0, 0];
   let lastTri = -1;
+  let lastClimateTri = -1;
+
+  // Multi-scale coherent 3D spherical domain warp for climate & lithology boundaries so 60km L0
+  // hexagons/triangles never produce straight-line stripes or 120-degree polygon corners in L1.
+  const climateWarp = createSphericalNoise(`${req.seed}:l1-climate-warp`);
+  const sf = Math.max(0.25, radiusKm / 6371);
+  const warpFreq1 = 26 * sf;  // ~245 km macro bend
+  const warpFreq2 = 74 * sf;  // ~86 km meso bend
+  const warpFreq3 = 210 * sf; // ~30 km fine edge breakup
+  const warpAmp1 = 82 / Math.max(500, radiusKm);
+  const warpAmp2 = 34 / Math.max(500, radiusKm);
+  const warpAmp3 = 13 / Math.max(500, radiusKm);
+
+  const findEnclosingTri = (
+    px: number,
+    py: number,
+    pz: number,
+    hintTri: number,
+    outW: [number, number, number],
+  ): number => {
+    if (hintTri >= 0 && testTriangleBarycentric(grid, index.triInvVol[hintTri], hintTri, px, py, pz, outW, -2e-4)) {
+      return hintTri;
+    }
+    const [face, u, v] = projectToCubeFace(px, py, pz);
+    const bu = Math.max(0, Math.min(G - 1, Math.floor((u + 1) * 0.5 * G)));
+    const bv = Math.max(0, Math.min(G - 1, Math.floor((v + 1) * 0.5 * G)));
+    const bIdx = face * G * G + bv * G + bu;
+    const start = index.bucketOffsets[bIdx];
+    const end = index.bucketOffsets[bIdx + 1];
+    for (let k = start; k < end; k++) {
+      const t = index.bucketTris[k];
+      if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, outW, -2e-4)) {
+        return t;
+      }
+    }
+    for (let k = start; k < end; k++) {
+      const t = index.bucketTris[k];
+      if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, outW, -1.5e-2)) {
+        return t;
+      }
+    }
+    return -1;
+  };
 
   for (let row = 0; row < paddedSize; row++) {
     // Row 0 is northern edge (+dyKm), row paddedSize-1 is southern edge (-dyKm)
@@ -301,39 +345,10 @@ export function projectPlanetToRegionWorkGrid(
       nyArr[idx] = py;
       nzArr[idx] = pz;
 
-      // Locate enclosing L0 geodesic triangle (hot-cache lastTri gives ~96% O(1) hit rate)
-      let foundTri = -1;
-      if (lastTri >= 0 && testTriangleBarycentric(grid, index.triInvVol[lastTri], lastTri, px, py, pz, weights)) {
-        foundTri = lastTri;
-      } else {
-        const [face, u, v] = projectToCubeFace(px, py, pz);
-        const bu = Math.max(0, Math.min(G - 1, Math.floor((u + 1) * 0.5 * G)));
-        const bv = Math.max(0, Math.min(G - 1, Math.floor((v + 1) * 0.5 * G)));
-        const bIdx = face * G * G + bv * G + bu;
-        const start = index.bucketOffsets[bIdx];
-        const end = index.bucketOffsets[bIdx + 1];
-        for (let k = start; k < end; k++) {
-          const t = index.bucketTris[k];
-          if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, weights, -2e-4)) {
-            foundTri = t;
-            lastTri = t;
-            break;
-          }
-        }
-        // Relaxed Float32 rounding pass (important at L7 where triangle det ~ 7.7e-5)
-        if (foundTri < 0) {
-          for (let k = start; k < end; k++) {
-            const t = index.bucketTris[k];
-            if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, weights, -1.5e-2)) {
-              foundTri = t;
-              lastTri = t;
-              break;
-            }
-          }
-        }
-      }
-
+      // Locate enclosing L0 geodesic triangle for exact elevation & tectonic alignment
+      const foundTri = findEnclosingTri(px, py, pz, lastTri, weights);
       if (foundTri >= 0) {
+        lastTri = foundTri;
         const a = grid.triangles[foundTri * 3];
         const b = grid.triangles[foundTri * 3 + 1];
         const c = grid.triangles[foundTri * 3 + 2];
@@ -350,22 +365,51 @@ export function projectPlanetToRegionWorkGrid(
         sedimentMeters[idx] = sed;
         baselineL0Elev[idx] = bed + sed;
 
-        const dominant = w0 >= w1 && w0 >= w2 ? a : w1 >= w2 ? b : c;
-        rockType[idx] = planet.rockType[dominant];
-        hardness[idx] = planet.hardness[a] * w0 + planet.hardness[b] * w1 + planet.hardness[c] * w2;
         volcanism[idx] = planet.volcanism[a] * w0 + planet.volcanism[b] * w1 + planet.volcanism[c] * w2;
         upliftRate[idx] = planet.upliftRate[a] * w0 + planet.upliftRate[b] * w1 + planet.upliftRate[c] * w2;
+        windEast[idx] = planet.windEast[a] * w0 + planet.windEast[b] * w1 + planet.windEast[c] * w2;
+        windNorth[idx] = planet.windNorth[a] * w0 + planet.windNorth[b] * w1 + planet.windNorth[c] * w2;
 
-        const tc = planet.tempC[a] * w0 + planet.tempC[b] * w1 + planet.tempC[c] * w2;
+        // Multi-scale domain-warped spherical lookup for climate & lithology
+        const n1x = climateWarp.sample3D(px * warpFreq1, py * warpFreq1, pz * warpFreq1);
+        const n1y = climateWarp.sample3D(px * warpFreq1 + 17.3, py * warpFreq1 - 11.7, pz * warpFreq1 + 29.1);
+        const n1z = climateWarp.sample3D(px * warpFreq1 - 23.1, py * warpFreq1 + 13.9, pz * warpFreq1 - 7.4);
+        const n2x = climateWarp.sample3D(px * warpFreq2 + 5.1, py * warpFreq2 + 9.2, pz * warpFreq2 - 3.7);
+        const n2y = climateWarp.sample3D(px * warpFreq2 - 8.4, py * warpFreq2 + 15.6, pz * warpFreq2 + 4.3);
+        const n2z = climateWarp.sample3D(px * warpFreq2 + 12.8, py * warpFreq2 - 6.9, pz * warpFreq2 + 18.2);
+        const n3x = climateWarp.sample3D(px * warpFreq3 - 14.2, py * warpFreq3 + 21.5, pz * warpFreq3 - 9.8);
+        const n3y = climateWarp.sample3D(px * warpFreq3 + 19.7, py * warpFreq3 - 3.4, pz * warpFreq3 + 11.1);
+        const n3z = climateWarp.sample3D(px * warpFreq3 - 6.5, py * warpFreq3 - 18.3, pz * warpFreq3 + 7.9);
+
+        let wpx = px + n1x * warpAmp1 + n2x * warpAmp2 + n3x * warpAmp3;
+        let wpy = py + n1y * warpAmp1 + n2y * warpAmp2 + n3y * warpAmp3;
+        let wpz = pz + n1z * warpAmp1 + n2z * warpAmp2 + n3z * warpAmp3;
+        const wInv = 1 / (Math.hypot(wpx, wpy, wpz) || 1);
+        wpx *= wInv;
+        wpy *= wInv;
+        wpz *= wInv;
+
+        const cTri = findEnclosingTri(wpx, wpy, wpz, lastClimateTri >= 0 ? lastClimateTri : foundTri, climateWeights);
+        const useTri = cTri >= 0 ? cTri : foundTri;
+        if (cTri >= 0) lastClimateTri = cTri;
+        const ca = grid.triangles[useTri * 3];
+        const cb = grid.triangles[useTri * 3 + 1];
+        const cc = grid.triangles[useTri * 3 + 2];
+        const cw0 = cTri >= 0 ? climateWeights[0] : w0;
+        const cw1 = cTri >= 0 ? climateWeights[1] : w1;
+        const cw2 = cTri >= 0 ? climateWeights[2] : w2;
+
+        const dominant = cw0 >= cw1 && cw0 >= cw2 ? ca : cw1 >= cw2 ? cb : cc;
+        rockType[idx] = planet.rockType[dominant];
+        hardness[idx] = planet.hardness[ca] * cw0 + planet.hardness[cb] * cw1 + planet.hardness[cc] * cw2;
+
+        const tc = planet.tempC[ca] * cw0 + planet.tempC[cb] * cw1 + planet.tempC[cc] * cw2;
         tempC[idx] = tc;
         baselineL0TempC[idx] = tc;
 
-        const pr = Math.max(0, planet.precipMmYr[a] * w0 + planet.precipMmYr[b] * w1 + planet.precipMmYr[c] * w2);
+        const pr = Math.max(0, planet.precipMmYr[ca] * cw0 + planet.precipMmYr[cb] * cw1 + planet.precipMmYr[cc] * cw2);
         precipMmYr[idx] = pr;
         baselineL0Precip[idx] = pr;
-
-        windEast[idx] = planet.windEast[a] * w0 + planet.windEast[b] * w1 + planet.windEast[c] * w2;
-        windNorth[idx] = planet.windNorth[a] * w0 + planet.windNorth[b] * w1 + planet.windNorth[c] * w2;
       } else {
         // Rare numerical edge fallback: find nearest L0 vertex
         let bestV = req.centerCellIndex;
@@ -393,6 +437,51 @@ export function projectPlanetToRegionWorkGrid(
       }
     }
   }
+
+  // 2-pass O(N) separable sliding-window smoothing on L0 baseline climate fields removes sharp
+  // 120-degree L0 hexagon corners and turns narrow cliff bands into broad organic climate gradients.
+  const smoothField2D = (field: Float32Array, size: number, radius: number): void => {
+    if (radius < 1 || size < 4) return;
+    const tmp = new Float32Array(field.length);
+    // Horizontal pass
+    for (let r = 0; r < size; r++) {
+      const off = r * size;
+      let sum = 0;
+      for (let c = -radius; c <= radius; c++) {
+        sum += field[off + (c < 0 ? 0 : c >= size ? size - 1 : c)];
+      }
+      const win = radius * 2 + 1;
+      for (let c = 0; c < size; c++) {
+        tmp[off + c] = sum / win;
+        const outC = c - radius;
+        const inC = c + radius + 1;
+        sum -= field[off + (outC < 0 ? 0 : outC)];
+        sum += field[off + (inC >= size ? size - 1 : inC)];
+      }
+    }
+    // Vertical pass
+    for (let c = 0; c < size; c++) {
+      let sum = 0;
+      for (let r = -radius; r <= radius; r++) {
+        sum += tmp[(r < 0 ? 0 : r >= size ? size - 1 : r) * size + c];
+      }
+      const win = radius * 2 + 1;
+      for (let r = 0; r < size; r++) {
+        field[r * size + c] = sum / win;
+        const outR = r - radius;
+        const inR = r + radius + 1;
+        sum -= tmp[(outR < 0 ? 0 : outR) * size + c];
+        sum += tmp[(inR >= size ? size - 1 : inR) * size + c];
+      }
+    }
+  };
+
+  const climateSmoothRadius = Math.max(2, Math.min(Math.floor(paddedSize / 12), Math.round(28 / cellSizeKm)));
+  smoothField2D(baselineL0Precip, paddedSize, climateSmoothRadius);
+  smoothField2D(baselineL0Precip, paddedSize, climateSmoothRadius);
+  precipMmYr.set(baselineL0Precip);
+  smoothField2D(baselineL0TempC, paddedSize, Math.max(1, Math.floor(climateSmoothRadius * 0.6)));
+  tempC.set(baselineL0TempC);
 
   // Project L0 major rivers into padded L1 plane for valley corridor guidance and halo boundaryInflow
   const halfPaddedKm = halfCenterIdx * cellSizeKm;
@@ -546,6 +635,7 @@ export function projectPlanetToRegionWorkGrid(
     spanKm: req.spanKm,
     cellSizeKm,
     radiusKm,
+    seed: req.seed,
     centerCellIndex: req.centerCellIndex,
     centerLat: req.centerLat,
     centerLon: req.centerLon,

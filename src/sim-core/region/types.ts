@@ -62,6 +62,7 @@ export interface RegionWorkGrid {
   readonly spanKm: number;
   readonly cellSizeKm: number;
   readonly radiusKm: number;
+  readonly seed: string;
   readonly centerCellIndex: number;
   readonly centerLat: number;
   readonly centerLon: number;
