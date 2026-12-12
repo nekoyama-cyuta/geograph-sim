@@ -201,15 +201,17 @@ export class RegionScene {
       verts.push(bx, by, bz, bx, baseY, bz, ax, baseY, az);
     };
 
-    // North, South, West, East borders (stride 2 for lightweight skirt mesh)
+    // North, South, West, East borders (clamped next index prevents open corner gap at W=1024)
     const step = W > 512 ? 2 : 1;
-    for (let c = 0; c < W - step; c += step) {
-      pushQuad(c + step, c); // North edge
-      pushQuad((H - 1) * W + c, (H - 1) * W + c + step); // South edge
+    for (let c = 0; c < W - 1; c += step) {
+      const nextC = Math.min(W - 1, c + step);
+      pushQuad(nextC, c); // North edge
+      pushQuad((H - 1) * W + c, (H - 1) * W + nextC); // South edge
     }
-    for (let r = 0; r < H - step; r += step) {
-      pushQuad(r * W, (r + step) * W); // West edge
-      pushQuad((r + step) * W + (W - 1), r * W + (W - 1)); // East edge
+    for (let r = 0; r < H - 1; r += step) {
+      const nextR = Math.min(H - 1, r + step);
+      pushQuad(r * W, nextR * W); // West edge
+      pushQuad(nextR * W + (W - 1), r * W + (W - 1)); // East edge
     }
 
     const geo = new THREE.BufferGeometry();
@@ -235,21 +237,85 @@ export class RegionScene {
   }
 
   private pickCellFromEvent(event: PointerEvent): number | null {
-    if (!this.renderer || !this.terrainMesh || !this.currentState) return null;
+    if (!this.renderer || !this.currentState) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
+    // Fast O(W+H) heightfield raymarch against bedrock+sediment (instant even at 1024x1024 = 2M tris)
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-    const hits = this.raycaster.intersectObject(this.terrainMesh, false);
-    if (hits.length === 0) return null;
+    const ray = this.raycaster.ray;
+    const state = this.currentState;
+    const W = state.width;
+    const H = state.height;
+    const scale = this.getHeightScale();
+    const half = WORLD_SPAN * 0.5;
+    const minY = (state.diagnostics?.minElevationM ?? -6000) * scale - 0.02;
+    const maxY = (state.diagnostics?.maxElevationM ?? 9000) * scale + 0.02;
 
-    const p = hits[0].point;
-    const W = this.currentState.width;
-    const H = this.currentState.height;
-    const col = Math.max(0, Math.min(W - 1, Math.round(((p.x + WORLD_SPAN * 0.5) / WORLD_SPAN) * (W - 1))));
-    const row = Math.max(0, Math.min(H - 1, Math.round(((p.z + WORLD_SPAN * 0.5) / WORLD_SPAN) * (H - 1))));
-    return row * W + col;
+    const box = new THREE.Box3(
+      new THREE.Vector3(-half, minY, -half),
+      new THREE.Vector3(half, maxY, half),
+    );
+    const hitStart = new THREE.Vector3();
+    if (!ray.intersectBox(box, hitStart)) return null;
+
+    // Compute ray entry/exit t along the bounding box
+    const ox = ray.origin.x, oy = ray.origin.y, oz = ray.origin.z;
+    const dx = ray.direction.x, dy = ray.direction.y, dz = ray.direction.z;
+    const tAxis = (o: number, d: number, lo: number, hi: number): [number, number] => {
+      if (Math.abs(d) < 1e-8) return [o >= lo && o <= hi ? -Infinity : Infinity, Infinity];
+      const t1 = (lo - o) / d;
+      const t2 = (hi - o) / d;
+      return t1 < t2 ? [t1, t2] : [t2, t1];
+    };
+    const [tx0, tx1] = tAxis(ox, dx, -half, half);
+    const [ty0, ty1] = tAxis(oy, dy, minY, maxY);
+    const [tz0, tz1] = tAxis(oz, dz, -half, half);
+    const tEnter = Math.max(0, tx0, ty0, tz0);
+    const tExit = Math.min(tx1, ty1, tz1);
+    if (tExit < tEnter) return null;
+
+    const sampleY = (x: number, z: number): number => {
+      const col = Math.max(0, Math.min(W - 1, Math.round(((x + half) / WORLD_SPAN) * (W - 1))));
+      const row = Math.max(0, Math.min(H - 1, Math.round(((z + half) / WORLD_SPAN) * (H - 1))));
+      const idx = row * W + col;
+      return (state.bedrockMeters[idx] + state.sedimentMeters[idx]) * scale;
+    };
+
+    const steps = Math.max(128, Math.min(512, Math.ceil((tExit - tEnter) / (WORLD_SPAN / W))));
+    const dt = (tExit - tEnter) / steps;
+    let prevT = tEnter;
+    let prevDiff = oy + dy * prevT - sampleY(ox + dx * prevT, oz + dz * prevT);
+
+    for (let s = 1; s <= steps; s++) {
+      const curT = tEnter + dt * s;
+      const cx = ox + dx * curT;
+      const cy = oy + dy * curT;
+      const cz = oz + dz * curT;
+      const curDiff = cy - sampleY(cx, cz);
+      if (curDiff <= 0 && prevDiff >= 0) {
+        // Binary refine intersection to sub-cell accuracy
+        let lo = prevT;
+        let hi = curT;
+        for (let b = 0; b < 6; b++) {
+          const mid = (lo + hi) * 0.5;
+          const mx = ox + dx * mid;
+          const my = oy + dy * mid;
+          const mz = oz + dz * mid;
+          if (my - sampleY(mx, mz) > 0) lo = mid;
+          else hi = mid;
+        }
+        const fx = ox + dx * hi;
+        const fz = oz + dz * hi;
+        const col = Math.max(0, Math.min(W - 1, Math.round(((fx + half) / WORLD_SPAN) * (W - 1))));
+        const row = Math.max(0, Math.min(H - 1, Math.round(((fz + half) / WORLD_SPAN) * (H - 1))));
+        return row * W + col;
+      }
+      prevT = curT;
+      prevDiff = curDiff;
+    }
+    return null;
   }
 
   private onPointerMove = (e: PointerEvent): void => {

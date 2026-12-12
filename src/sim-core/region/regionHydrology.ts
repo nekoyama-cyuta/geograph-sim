@@ -46,6 +46,10 @@ class FlatMinHeap {
     }
   }
 
+  minKey(): number {
+    return this.size > 0 ? this.keys[0] : Infinity;
+  }
+
   pop(): number {
     const top = this.vals[0];
     const n = --this.size;
@@ -133,17 +137,17 @@ export function computeRegionHydrology(
   }
 
   const EPS = 0.02; // 2cm strict increment safely representable in Float32
-  const popOrder = new Int32Array(cellCount);
-  let popCount = 0;
 
-  // Barnes (2014) PitQueue FIFO: depression cells bypass O(log N) heap pushes
+  // Barnes (2014) PitQueue FIFO: pop from pitQueue only while its elevation <= heap.minKey()
   const pitQueue = new Int32Array(cellCount);
   let pitHead = 0;
   let pitTail = 0;
 
   while (pitHead < pitTail || heap.size > 0) {
-    const u = pitHead < pitTail ? pitQueue[pitHead++] : heap.pop();
-    popOrder[popCount++] = u;
+    const usePit =
+      pitHead < pitTail &&
+      (heap.size === 0 || drainageElev[pitQueue[pitHead]] <= heap.minKey());
+    const u = usePit ? pitQueue[pitHead++] : heap.pop();
     const elevU = drainageElev[u];
     const spillU = spillSurface[u];
     const ur = (u / N) | 0;
@@ -255,10 +259,25 @@ export function computeRegionHydrology(
     }
   }
 
-  // Reverse pop order gives descending drainageElev topological order
-  const topoOrder = new Int32Array(popCount);
-  for (let i = 0; i < popCount; i++) {
-    topoOrder[i] = popOrder[popCount - 1 - i];
+  // Exact O(V) Kahn topological sort directly over receiver[] (guarantees zero flow/sediment drops)
+  const inDeg = new Uint8Array(cellCount);
+  for (let i = 0; i < cellCount; i++) {
+    const rec = receiver[i];
+    if (rec >= 0) inDeg[rec]++;
+  }
+  const topoOrder = new Int32Array(cellCount);
+  let tHead = 0;
+  let tTail = 0;
+  for (let i = 0; i < cellCount; i++) {
+    if (inDeg[i] === 0) topoOrder[tTail++] = i;
+  }
+  while (tHead < tTail) {
+    const u = topoOrder[tHead++];
+    const rec = receiver[u];
+    if (rec >= 0) {
+      inDeg[rec]--;
+      if (inDeg[rec] === 0) topoOrder[tTail++] = rec;
+    }
   }
 
   // Flow accumulation in exact Phase 1 physical units: (m/yr) * km^2 + inherited L0 boundaryInflow
@@ -270,7 +289,7 @@ export function computeRegionHydrology(
     }
   }
 
-  for (let k = 0; k < popCount; k++) {
+  for (let k = 0; k < tTail; k++) {
     const u = topoOrder[k];
     const rec = receiver[u];
     if (rec >= 0) {

@@ -127,12 +127,15 @@ export function applyRegionStructuralRelief(
     }
 
     // Gentle L0 river valley guidance: suppress positive ridge spikes across L0 major river axis
-    // and carve a soft broad valley trough so L1 drainage stays faithful to L0 geography.
+    // and carve a soft broad valley trough (tapered near sea level to preserve coastal river mouths).
     if (corridor > 0.01 && baseElev > 0) {
       if (delta > 0) {
         delta *= 1 - 0.85 * corridor;
+      } else if (work.inletMask[i] === 1) {
+        delta *= 0.2;
       }
-      const valleyDepth = corridor * (110 + 180 * orogenWeight);
+      const coastTaper = Math.min(1, baseElev / 220);
+      const valleyDepth = corridor * (110 + 180 * orogenWeight) * coastTaper;
       delta -= valleyDepth;
     }
 

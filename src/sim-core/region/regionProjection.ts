@@ -122,6 +122,7 @@ function testTriangleBarycentric(
   py: number,
   pz: number,
   outWeights: [number, number, number],
+  tolerance = -2e-4,
 ): boolean {
   if (invVol === 0) return false;
   const a = grid.triangles[t * 3];
@@ -134,15 +135,15 @@ function testTriangleBarycentric(
 
   // wa = det(p, b, c) / det(a, b, c)
   const wa = (px * (by * cz - bz * cy) + py * (bz * cx - bx * cz) + pz * (bx * cy - by * cx)) * invVol;
-  if (wa < -2e-4) return false;
+  if (wa < tolerance) return false;
 
   // wb = det(a, p, c) / det(a, b, c)
   const wb = (ax * (py * cz - pz * cy) + ay * (pz * cx - px * cz) + az * (px * cy - py * cx)) * invVol;
-  if (wb < -2e-4) return false;
+  if (wb < tolerance) return false;
 
   // wc = det(a, b, p) / det(a, b, c)
   const wc = (ax * (by * pz - bz * py) + ay * (bz * px - bx * pz) + az * (bx * py - by * px)) * invVol;
-  if (wc < -2e-4) return false;
+  if (wc < tolerance) return false;
 
   const ca = Math.max(0, wa);
   const cb = Math.max(0, wb);
@@ -313,10 +314,21 @@ export function projectPlanetToRegionWorkGrid(
         const end = index.bucketOffsets[bIdx + 1];
         for (let k = start; k < end; k++) {
           const t = index.bucketTris[k];
-          if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, weights)) {
+          if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, weights, -2e-4)) {
             foundTri = t;
             lastTri = t;
             break;
+          }
+        }
+        // Relaxed Float32 rounding pass (important at L7 where triangle det ~ 7.7e-5)
+        if (foundTri < 0) {
+          for (let k = start; k < end; k++) {
+            const t = index.bucketTris[k];
+            if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, weights, -1.5e-2)) {
+              foundTri = t;
+              lastTri = t;
+              break;
+            }
           }
         }
       }
@@ -390,6 +402,10 @@ export function projectPlanetToRegionWorkGrid(
     const cells = river.cells;
     if (cells.length < 2) continue;
 
+    // Track inside/outside state across the entire river polyline (Important #1)
+    let prevInside: boolean | null = null;
+    let riverEntryInjected = false;
+
     for (let k = 0; k < cells.length - 1; k++) {
       const cA = cells[k];
       const cB = cells[k + 1];
@@ -401,17 +417,25 @@ export function projectPlanetToRegionWorkGrid(
         grid.nx[cB], grid.ny[cB], grid.nz[cB],
         cx, cy, cz, east, north, radiusKm,
       );
-      if (!pA || !pB) continue;
+      if (!pA || !pB) {
+        prevInside = false;
+        continue;
+      }
 
       const margin = halfPaddedKm + 40;
       const minX = Math.min(pA[0], pB[0]);
       const maxX = Math.max(pA[0], pB[0]);
       const minY = Math.min(pA[1], pB[1]);
       const maxY = Math.max(pA[1], pB[1]);
-      if (maxX < -margin || minX > margin || maxY < -margin || minY > margin) continue;
+      if (maxX < -margin || minX > margin || maxY < -margin || minY > margin) {
+        prevInside = false;
+        continue;
+      }
 
-      const segFlow = Math.max(planet.flowAccum[cA], planet.flowAccum[cB], river.maxFlow * 0.25);
-      const flowStrength = Math.min(1, Math.max(0.25, (Math.log10(1 + segFlow) - 4.0) / 2.2));
+      const flowA = planet.flowAccum[cA];
+      const flowB = planet.flowAccum[cB];
+      const maxSegFlow = Math.max(flowA, flowB);
+      const flowStrength = Math.min(1, Math.max(0.25, (Math.log10(1 + maxSegFlow) - 4.0) / 2.2));
       const corridorWidthKm = 10 + 12 * flowStrength;
       const corridorCells = Math.max(2, Math.ceil(corridorWidthKm / cellSizeKm));
 
@@ -420,7 +444,6 @@ export function projectPlanetToRegionWorkGrid(
       const perpX = segLenKm > 1e-3 ? -(pB[1] - pA[1]) / segLenKm : 0;
       const perpY = segLenKm > 1e-3 ? (pB[0] - pA[0]) / segLenKm : 0;
 
-      let prevInside = false;
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
         let xKm = pA[0] + (pB[0] - pA[0]) * t;
@@ -446,22 +469,46 @@ export function projectPlanetToRegionWorkGrid(
           const col = Math.round(colF);
           const row = Math.round(rowF);
 
-          // Detect L0 river entering the halo perimeter from outside -> inject boundaryInflow
-          if (!prevInside && s > 0) {
-            const clampedCol = Math.max(0, Math.min(paddedSize - 1, col));
-            const clampedRow = Math.max(0, Math.min(paddedSize - 1, row));
-            // Snap inlet onto perimeter ring (or 1 cell inside) and mark inletMask
-            const bIdx = clampedRow * paddedSize + clampedCol;
-            if (segFlow > boundaryInflow[bIdx]) {
-              boundaryInflow[bIdx] = segFlow;
+          // Detect genuine outside-to-inside crossing once per river entry and snap to true outer rim (Critical #2)
+          if (prevInside === false && !riverEntryInjected) {
+            riverEntryInjected = true;
+            const localFlow = flowA * (1 - t) + flowB * t;
+            const distTop = row;
+            const distBot = paddedSize - 1 - row;
+            const distLeft = col;
+            const distRight = paddedSize - 1 - col;
+            const minEdge = Math.min(distTop, distBot, distLeft, distRight);
+
+            let rimR = row;
+            let rimC = col;
+            if (minEdge === distTop) rimR = 0;
+            else if (minEdge === distBot) rimR = paddedSize - 1;
+            else if (minEdge === distLeft) rimC = 0;
+            else rimC = paddedSize - 1;
+
+            const bIdx = rimR * paddedSize + rimC;
+            if (localFlow > boundaryInflow[bIdx]) {
+              boundaryInflow[bIdx] = localFlow;
             }
-            // Mark small 3x3 inlet guard so Priority-Flood lets inflow drain inward rather than back out the rim
-            for (let dr = -1; dr <= 1; dr++) {
-              for (let dc = -1; dc <= 1; dc++) {
-                const rr = clampedRow + dr;
-                const cc = clampedCol + dc;
-                if (rr >= 0 && rr < paddedSize && cc >= 0 && cc < paddedSize) {
-                  inletMask[rr * paddedSize + cc] = 1;
+
+            // Guard perimeter across the valley entry width so inflow drains inward rather than leaking out rim
+            const guardHalf = Math.max(2, Math.ceil(corridorCells * 0.65));
+            if (rimR === 0 || rimR === paddedSize - 1) {
+              const rIn = rimR === 0 ? 1 : paddedSize - 2;
+              for (let dc = -guardHalf; dc <= guardHalf; dc++) {
+                const cc = rimC + dc;
+                if (cc >= 0 && cc < paddedSize) {
+                  inletMask[rimR * paddedSize + cc] = 1;
+                  inletMask[rIn * paddedSize + cc] = 1;
+                }
+              }
+            } else {
+              const cIn = rimC === 0 ? 1 : paddedSize - 2;
+              for (let dr = -guardHalf; dr <= guardHalf; dr++) {
+                const rr = rimR + dr;
+                if (rr >= 0 && rr < paddedSize) {
+                  inletMask[rr * paddedSize + rimC] = 1;
+                  inletMask[rr * paddedSize + cIn] = 1;
                 }
               }
             }

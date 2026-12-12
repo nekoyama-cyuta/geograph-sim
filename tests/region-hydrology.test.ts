@@ -97,4 +97,54 @@ describe('L1 2D Priority-Flood, Inland Lakes, and D8 Flow Accumulation', () => {
       expect(work.slopeRad.every(Number.isFinite)).toBe(true);
     }
   });
+
+  it('strictly conserves total runoff + boundaryInflow across undulating flat depressions (Critical #1 Kahn topoOrder)', () => {
+    const grid = getGeodesicGrid(3, 6371);
+    const planet = createEmptyPlanetState(grid.cellCount);
+    planet.bedrockMeters.fill(100);
+    planet.precipMmYr.fill(1000);
+    const work = projectPlanetToRegionWorkGrid(grid, planet, {
+      centerCellIndex: 0, centerLat: 0, centerLon: 0, spanKm: 256, resolution: 48, haloCells: 8, seed: 'mass-cons',
+    });
+
+    const N = work.paddedSize;
+    // Construct a flat basin at 100.00m (spilled from an outlet at 100.00m) adjacent to a slightly higher saddle at 100.05m
+    // so EPS=0.02 PitQueue depth (>5 steps -> 100.10m) exceeds the adjacent saddle (100.05m)!
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const idx = r * N + c;
+        if (r === 0 || r === N - 1 || c === 0 || c === N - 1) {
+          work.bedrockMeters[idx] = c === N - 1 && r === Math.floor(N / 2) ? 100.0 : c === 0 && r === Math.floor(N / 2) ? 100.05 : 200;
+        } else {
+          work.bedrockMeters[idx] = 99.5; // Flat interior below both outlets
+        }
+        work.precipMmYr[idx] = 1000;
+      }
+    }
+
+    const hydro = computeRegionHydrology(work, standardFantasyProfile);
+
+    // Every edge u -> receiver[u] must have u appearing BEFORE receiver[u] in topoOrder
+    const posInTopo = new Int32Array(work.cellCount).fill(-1);
+    for (let k = 0; k < hydro.topoOrder.length; k++) {
+      posInTopo[hydro.topoOrder[k]] = k;
+    }
+    let topoViolations = 0;
+    let totalInputRunoff = 0;
+    let totalOutletFlow = 0;
+    const cellAreaKm2 = work.cellSizeKm * work.cellSizeKm;
+    for (let i = 0; i < work.cellCount; i++) {
+      const rec = hydro.receiver[i];
+      if (rec >= 0) {
+        if (posInTopo[i] > posInTopo[rec]) topoViolations++;
+      } else if (work.bedrockMeters[i] > 0) {
+        totalOutletFlow += work.flowAccum[i];
+      }
+      if (work.bedrockMeters[i] > 0) {
+        totalInputRunoff += (work.precipMmYr[i] / 1000) * cellAreaKm2 + work.boundaryInflow[i];
+      }
+    }
+    expect(topoViolations).toBe(0);
+    expect(totalOutletFlow).toBeCloseTo(totalInputRunoff, 0);
+  });
 });

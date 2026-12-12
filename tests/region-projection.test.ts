@@ -107,5 +107,48 @@ describe('L0 -> L1 Spherical Projection and Barycentric Interpolation', () => {
     }
     expect(maxCorridor).toBeGreaterThan(0.5);
     expect(totalBoundaryInflow).toBeGreaterThan(50000);
+    // Must not duplicate inflow multiple times for a single river entry (Important #1)
+    expect(totalBoundaryInflow).toBeLessThanOrEqual(260000);
+
+    // Every cell with boundaryInflow must lie on the true outer halo perimeter ring (Critical #2)
+    const P = work.paddedSize;
+    for (let r = 0; r < P; r++) {
+      for (let c = 0; c < P; c++) {
+        if (work.boundaryInflow[r * P + c] > 0) {
+          const isRim = r === 0 || r === P - 1 || c === 0 || c === P - 1;
+          expect(isRim).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('interpolates L7 (163,842 cells) near pole & antimeridian smoothly without falling back to slow nearest-vertex scan (Important #4)', () => {
+    const grid7 = getGeodesicGrid(7, 6371);
+    const planet7 = createEmptyPlanetState(grid7.cellCount);
+    for (let i = 0; i < grid7.cellCount; i++) {
+      planet7.bedrockMeters[i] = 1000 * grid7.nx[i] + 1500 * grid7.ny[i] - 900 * grid7.nz[i];
+      planet7.hardness[i] = 0.6;
+    }
+
+    const t0 = performance.now();
+    const work = projectPlanetToRegionWorkGrid(grid7, planet7, {
+      centerCellIndex: 0,
+      centerLat: (85 * Math.PI) / 180,
+      centerLon: Math.PI,
+      spanKm: 512,
+      resolution: 64,
+      haloCells: 8,
+      seed: 'l7-test',
+    });
+    const elapsedMs = performance.now() - t0;
+
+    let maxErr = 0;
+    for (let i = 0; i < work.cellCount; i++) {
+      const expected = 1000 * work.nx[i] + 1500 * work.ny[i] - 900 * work.nz[i];
+      const err = Math.abs(work.bedrockMeters[i] - expected);
+      if (err > maxErr) maxErr = err;
+    }
+    expect(maxErr).toBeLessThan(8);
+    expect(elapsedMs).toBeLessThan(800);
   });
 });
