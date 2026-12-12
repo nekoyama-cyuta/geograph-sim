@@ -1,16 +1,26 @@
+import type * as THREE from 'three';
 import { getGeodesicGrid } from '../sim-core/math/geodesicGrid';
 import { standardFantasyProfile } from '../sim-core/worldview/standardFantasy';
 import type { GeodesicGrid, PlanetGridState } from '../sim-core/worldview/types';
 import { PlanetScene } from '../viewer/PlanetScene';
+import {
+  buildPlateMotionArrows,
+  computeOverlayColors,
+  OVERLAY_LABELS,
+  type OverlayMode,
+} from '../viewer/overlays';
 import { createSimWorkerClient } from '../worker/workerClient';
+import { CellInspector } from './CellInspector';
 
 export class AppShell {
   private root: HTMLElement;
   private scene = new PlanetScene();
   private worker = createSimWorkerClient();
+  private inspector!: CellInspector;
 
   private currentGrid: GeodesicGrid | null = null;
   private currentState: PlanetGridState | null = null;
+  private overlayMode: OverlayMode = 'normal';
   private seed = 'terra-42';
   private subdivisionLevel = 6;
 
@@ -27,6 +37,11 @@ export class AppShell {
   }
 
   private renderLayout(): void {
+    const overlayButtons = OVERLAY_LABELS.map(
+      (item) =>
+        `<button class="ts-overlay-btn ${item.id === this.overlayMode ? 'active' : ''}" data-overlay="${item.id}">${item.label}</button>`,
+    ).join('');
+
     this.root.innerHTML = `
       <div class="ts-layout">
         <aside class="ts-sidebar">
@@ -35,6 +50,7 @@ export class AppShell {
             <span class="ts-badge">Phase 1 · L0</span>
           </div>
           <section class="ts-section">
+            <div class="ts-section-title">惑星生成コントロール</div>
             <label class="ts-label">シード</label>
             <div class="ts-row">
               <input id="ts-seed" class="ts-input" type="text" value="${this.seed}" />
@@ -56,6 +72,12 @@ export class AppShell {
             </div>
             <div id="ts-status" class="ts-status">待機中</div>
           </section>
+          <section class="ts-section">
+            <div class="ts-section-title">レイヤーオーバーレイ</div>
+            <div class="ts-overlay-grid" id="ts-overlay-grid">
+              ${overlayButtons}
+            </div>
+          </section>
           <div id="ts-extra-panels"></div>
         </aside>
         <main class="ts-viewport" id="ts-viewport"></main>
@@ -64,6 +86,10 @@ export class AppShell {
 
     const viewport = this.root.querySelector('#ts-viewport') as HTMLElement;
     this.scene.mount(viewport);
+    this.inspector = new CellInspector(viewport);
+    this.scene.onCellPick((cellIdx, isClick) => {
+      this.inspector.update(this.currentGrid, this.currentState, standardFantasyProfile, cellIdx, isClick);
+    });
 
     this.statusEl = this.root.querySelector('#ts-status') as HTMLElement;
     this.progressBarEl = this.root.querySelector('#ts-progress-bar') as HTMLElement;
@@ -92,6 +118,7 @@ export class AppShell {
       const v = Number(exagInput.value);
       exagVal.textContent = `${v}x`;
       this.scene.setExaggeration(v);
+      this.refreshOverlay();
     });
 
     this.generateBtn.addEventListener('click', () => {
@@ -105,6 +132,35 @@ export class AppShell {
       this.cancelBtn.disabled = true;
       this.generateBtn.disabled = false;
     });
+
+    const overlayGrid = this.root.querySelector('#ts-overlay-grid') as HTMLElement;
+    overlayGrid.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest('button[data-overlay]') as HTMLButtonElement | null;
+      if (!btn) return;
+      this.overlayMode = btn.dataset.overlay as OverlayMode;
+      overlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => {
+        el.classList.toggle('active', el === btn);
+      });
+      this.refreshOverlay();
+    });
+  }
+
+  private refreshOverlay(): void {
+    if (!this.currentGrid || !this.currentState) return;
+    const colors = computeOverlayColors(
+      this.currentGrid,
+      this.currentState,
+      standardFantasyProfile,
+      this.overlayMode,
+    );
+    this.scene.updateVertexColors(colors);
+    this.scene.setOceanVisible(this.overlayMode === 'normal' || this.overlayMode === 'elevation');
+
+    const extras: THREE.Object3D[] = [];
+    if (this.overlayMode === 'plates') {
+      extras.push(buildPlateMotionArrows(this.currentGrid, this.currentState, this.scene.getExaggeration()));
+    }
+    this.scene.setExtraObjects(extras);
   }
 
   private bindWorkerProgress(): void {
@@ -130,7 +186,15 @@ export class AppShell {
         standardFantasyProfile.planetPhysics.radiusKm,
       );
       this.currentState = res.state;
-      this.scene.updatePlanet(this.currentGrid, this.currentState);
+      this.inspector.setPinned(null);
+      const colors = computeOverlayColors(
+        this.currentGrid,
+        this.currentState,
+        standardFantasyProfile,
+        this.overlayMode,
+      );
+      this.scene.updatePlanet(this.currentGrid, this.currentState, colors);
+      this.refreshOverlay();
       this.progressBarEl.style.width = '100%';
       this.statusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${this.currentGrid.cellCount.toLocaleString()}セル)`;
     } catch (err) {
