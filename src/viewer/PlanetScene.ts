@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { regionPointToSphereNormal } from '../sim-core/region/regionProjection';
 import type { GeodesicGrid, PlanetGridState } from '../sim-core/worldview/types';
 
 export type CellPickCallback = (cellIndex: number | null, isClick: boolean) => void;
@@ -17,6 +18,7 @@ export class PlanetScene {
   private oceanMesh: THREE.Mesh | null = null;
   private atmosphereMesh: THREE.Mesh | null = null;
   private extraGroup = new THREE.Group();
+  private footprintLine: THREE.LineLoop | null = null;
 
   private currentGrid: GeodesicGrid | null = null;
   private currentState: PlanetGridState | null = null;
@@ -133,6 +135,52 @@ export class PlanetScene {
     if (this.oceanMesh) {
       this.oceanMesh.visible = visible;
     }
+  }
+
+  setSelectionFootprint(
+    centerLat: number | null,
+    centerLon: number | null,
+    spanKm = 512,
+    radiusKm = 6371,
+  ): void {
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+    if (centerLat === null || centerLon === null) return;
+
+    const half = spanKm * 0.5;
+    const segs = 12;
+    const pts: number[] = [];
+    // Lift slightly above displaced mountains so the footprint box is clearly visible on the globe
+    const liftR = PLANET_BASE_RADIUS + (9000 * this.exaggeration) / (radiusKm * 1000) * 0.65 + 0.012;
+
+    const pushEdge = (x0: number, y0: number, x1: number, y1: number) => {
+      for (let s = 0; s < segs; s++) {
+        const t = s / segs;
+        const [nx, ny, nz] = regionPointToSphereNormal(
+          centerLat,
+          centerLon,
+          x0 + (x1 - x0) * t,
+          y0 + (y1 - y0) * t,
+          radiusKm,
+        );
+        pts.push(nx * liftR, ny * liftR, nz * liftR);
+      }
+    };
+    pushEdge(-half, half, half, half);
+    pushEdge(half, half, half, -half);
+    pushEdge(half, -half, -half, -half);
+    pushEdge(-half, -half, -half, half);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const mat = new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.95 });
+    this.footprintLine = new THREE.LineLoop(geo, mat);
+    this.footprintLine.renderOrder = 5;
+    this.scene.add(this.footprintLine);
   }
 
   setExtraObjects(objects: THREE.Object3D[]): void {

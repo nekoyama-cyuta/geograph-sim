@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { createEmptyPlanetState } from '../src/sim-core/worldview/types';
+import { createEmptyRegionState, type RegionRequest } from '../src/sim-core/region/types';
 import { createSimWorkerClient } from '../src/worker/workerClient';
 import type { WorkerRequestMessage, WorkerResponseMessage } from '../src/worker/sim.worker';
 
@@ -73,6 +74,45 @@ describe('SimWorkerClient race and cancellation safety (Review Focus #2)', () =>
     const res = await run2;
     expect(res.state.cellCount).toBe(42);
     expect(res.elapsedMs).toBe(55);
+    client.dispose();
+  });
+
+  it('supports runRegion with requestId gating and cancels stale region jobs cleanly (Review Focus #5)', async () => {
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    const client = createSimWorkerClient();
+    const planet = createEmptyPlanetState(16);
+    const req: RegionRequest = {
+      centerCellIndex: 0,
+      centerLat: 0,
+      centerLon: 0,
+      spanKm: 512,
+      resolution: 64,
+      haloCells: 8,
+      seed: 'r-1',
+    };
+
+    const p1 = client.runRegion({
+      planet,
+      planetSubdivisionLevel: 4,
+      worldviewId: 'standard-fantasy',
+      regionRequest: req,
+    });
+    const w1 = MockWorker.instances[0];
+    const p2 = client.runRegion({
+      planet,
+      planetSubdivisionLevel: 4,
+      worldviewId: 'standard-fantasy',
+      regionRequest: { ...req, resolution: 128 },
+    });
+    const w2 = MockWorker.instances[1];
+    expect(w1.terminated).toBe(true);
+    await expect(p1).rejects.toThrow(/cancelled/i);
+
+    const regState = createEmptyRegionState({ ...req, resolution: 128 });
+    w2.emitMessage({ type: 'regionComplete', requestId: 2, state: regState, elapsedMs: 123 });
+    const res = await p2;
+    expect(res.state.width).toBe(128);
+    expect(res.elapsedMs).toBe(123);
     client.dispose();
   });
 });
