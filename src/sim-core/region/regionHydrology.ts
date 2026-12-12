@@ -74,6 +74,7 @@ class FlatMinHeap {
 export function computeRegionHydrology(
   work: RegionWorkGrid,
   _profile: WorldviewProfile,
+  computeExtras = true,
 ): RegionHydrologyResult {
   const N = work.paddedSize;
   const cellCount = work.cellCount;
@@ -135,8 +136,13 @@ export function computeRegionHydrology(
   const popOrder = new Int32Array(cellCount);
   let popCount = 0;
 
-  while (heap.size > 0) {
-    const u = heap.pop();
+  // Barnes (2014) PitQueue FIFO: depression cells bypass O(log N) heap pushes
+  const pitQueue = new Int32Array(cellCount);
+  let pitHead = 0;
+  let pitTail = 0;
+
+  while (pitHead < pitTail || heap.size > 0) {
+    const u = pitHead < pitTail ? pitQueue[pitHead++] : heap.pop();
     popOrder[popCount++] = u;
     const elevU = drainageElev[u];
     const spillU = spillSurface[u];
@@ -158,7 +164,7 @@ export function computeRegionHydrology(
         drainageElev[v] = raised;
         fillDepth[v] = Math.max(0, spillU - rv);
         spillSurface[v] = spillU;
-        heap.push(raised, v);
+        pitQueue[pitTail++] = v;
       } else {
         drainageElev[v] = rv;
         fillDepth[v] = 0;
@@ -203,46 +209,48 @@ export function computeRegionHydrology(
     }
   }
 
-  // Detect large deep inland basins as endorheic lakes
-  const minLakeAreaKm2 = 30;
-  const minLakeCells = Math.max(16, Math.round(minLakeAreaKm2 / Math.max(0.05, cellAreaKm2)));
-  const lakeDepthThreshM = 18;
-  const seenComp = new Uint8Array(cellCount);
-  const compQueue = new Int32Array(cellCount);
+  // Detect large deep inland basins as endorheic lakes (skipped during intermediate erosion passes)
+  if (computeExtras) {
+    const minLakeAreaKm2 = 30;
+    const minLakeCells = Math.max(16, Math.round(minLakeAreaKm2 / Math.max(0.05, cellAreaKm2)));
+    const lakeDepthThreshM = 18;
+    const seenComp = new Uint8Array(cellCount);
+    const compQueue = new Int32Array(cellCount);
 
-  for (let i = 0; i < cellCount; i++) {
-    if (seenComp[i] === 1 || rawElev[i] <= 0 || fillDepth[i] < lakeDepthThreshM) continue;
-    let head = 0;
-    let tail = 0;
-    seenComp[i] = 1;
-    compQueue[tail++] = i;
-    let precipSum = 0;
-    let maxSpill = spillSurface[i];
+    for (let i = 0; i < cellCount; i++) {
+      if (seenComp[i] === 1 || rawElev[i] <= 0 || fillDepth[i] < lakeDepthThreshM) continue;
+      let head = 0;
+      let tail = 0;
+      seenComp[i] = 1;
+      compQueue[tail++] = i;
+      let precipSum = 0;
+      let maxSpill = spillSurface[i];
 
-    while (head < tail) {
-      const u = compQueue[head++];
-      precipSum += work.precipMmYr[u];
-      if (spillSurface[u] > maxSpill) maxSpill = spillSurface[u];
-      const ur = (u / N) | 0;
-      const uc = u - ur * N;
-      for (let d = 0; d < 8; d++) {
-        const vr = ur + DR[d];
-        const vc = uc + DC[d];
-        if (vr < 0 || vr >= N || vc < 0 || vc >= N) continue;
-        const v = vr * N + vc;
-        if (seenComp[v] === 0 && rawElev[v] > 0 && fillDepth[v] >= lakeDepthThreshM) {
-          seenComp[v] = 1;
-          compQueue[tail++] = v;
+      while (head < tail) {
+        const u = compQueue[head++];
+        precipSum += work.precipMmYr[u];
+        if (spillSurface[u] > maxSpill) maxSpill = spillSurface[u];
+        const ur = (u / N) | 0;
+        const uc = u - ur * N;
+        for (let d = 0; d < 8; d++) {
+          const vr = ur + DR[d];
+          const vc = uc + DC[d];
+          if (vr < 0 || vr >= N || vc < 0 || vc >= N) continue;
+          const v = vr * N + vc;
+          if (seenComp[v] === 0 && rawElev[v] > 0 && fillDepth[v] >= lakeDepthThreshM) {
+            seenComp[v] = 1;
+            compQueue[tail++] = v;
+          }
         }
       }
-    }
 
-    const avgPrecip = tail > 0 ? precipSum / tail : 0;
-    if (tail >= minLakeCells && avgPrecip >= 120) {
-      for (let k = 0; k < tail; k++) {
-        const cIdx = compQueue[k];
-        work.isLake[cIdx] = 1;
-        work.waterSurfaceMeters[cIdx] = maxSpill;
+      const avgPrecip = tail > 0 ? precipSum / tail : 0;
+      if (tail >= minLakeCells && avgPrecip >= 120) {
+        for (let k = 0; k < tail; k++) {
+          const cIdx = compQueue[k];
+          work.isLake[cIdx] = 1;
+          work.waterSurfaceMeters[cIdx] = maxSpill;
+        }
       }
     }
   }
@@ -271,6 +279,9 @@ export function computeRegionHydrology(
   }
 
   // Physical slopeRad (central finite differences) & soilMoisture (0..1)
+  if (!computeExtras) {
+    return { drainageElev, receiver, topoOrder };
+  }
   const inv2d = 1 / (2 * cellSizeM);
   for (let r = 0; r < N; r++) {
     const rUp = r > 0 ? r - 1 : 0;

@@ -31,46 +31,27 @@ export function applyDropletErosion(
   }
 
   const inertia = 0.25;
+  const oneMinusInertia = 1 - inertia;
   const capacityFactor = 1.8;
   const minSlopeM = 1.2;
   const depositSpeed = 0.28;
   const erodeSpeed = 0.08 * Math.max(0.25, profile.erosion.streamPowerK / 0.018);
-  const evaporateSpeed = 0.035;
-  const maxLifetime = Math.min(56, Math.max(24, Math.floor(N * 0.12)));
+  const evaporateFactor = 1 - 0.035;
+  const maxLifetime = Math.min(48, Math.max(24, Math.floor(N * 0.1)));
   const maxErodePerStep = 24.0;
   const minCoord = 1.5;
-  const maxCoord = N - 2.5;
-
-  const depositAt = (idx: number, amount: number): void => {
-    if (amount <= 0) return;
-    sedimentMeters[idx] += amount;
-    elev[idx] += amount;
-  };
-
-  const erodeCell = (idx: number, amount: number): void => {
-    if (amount <= 0) return;
-    const sed = sedimentMeters[idx];
-    const fromSed = sed >= amount ? amount : sed;
-    sedimentMeters[idx] = Math.max(0, sed - fromSed);
-    const rem = amount - fromSed;
-    if (rem > 0) {
-      bedrockMeters[idx] -= rem;
-    }
-    elev[idx] = bedrockMeters[idx] + sedimentMeters[idx];
-  };
+  const spanCoord = N - 2.5 - minCoord;
 
   for (let d = 0; d < dropletCount; d++) {
-    let px = minCoord + rng.nextFloat() * (maxCoord - minCoord);
-    let py = minCoord + rng.nextFloat() * (maxCoord - minCoord);
+    let px = minCoord + rng.nextFloat() * spanCoord;
+    let py = minCoord + rng.nextFloat() * spanCoord;
 
-    const startCol = px | 0;
-    const startRow = py | 0;
-    const startIdx = startRow * N + startCol;
+    const startIdx = (py | 0) * N + (px | 0);
     if (elev[startIdx] <= 2) continue;
 
     // Rainfall-weighted initial droplet water volume
     const localRain = precipMmYr[startIdx];
-    let water = 0.35 + 1.15 * Math.min(1, localRain / 1500);
+    let water = 0.35 + 1.15 * (localRain < 1500 ? localRain / 1500 : 1);
     let dirX = 0;
     let dirY = 0;
     let speed = 1.0;
@@ -83,6 +64,8 @@ export function applyDropletErosion(
 
       const fx = px - col;
       const fy = py - row;
+      const ifx = 1 - fx;
+      const ify = 1 - fy;
       const i00 = row * N + col;
       const i10 = i00 + 1;
       const i01 = i00 + N;
@@ -93,26 +76,22 @@ export function applyDropletErosion(
       const h01 = elev[i01];
       const h11 = elev[i11];
 
-      const gx = (h10 - h00) * (1 - fy) + (h11 - h01) * fy;
-      const gy = (h01 - h00) * (1 - fx) + (h11 - h10) * fx;
-      const oldH =
-        h00 * (1 - fx) * (1 - fy) +
-        h10 * fx * (1 - fy) +
-        h01 * (1 - fx) * fy +
-        h11 * fx * fy;
-
+      const gx = (h10 - h00) * ify + (h11 - h01) * fy;
+      const gy = (h01 - h00) * ifx + (h11 - h10) * fx;
+      const oldH = h00 * ifx * ify + h10 * fx * ify + h01 * ifx * fy + h11 * fx * fy;
       if (oldH <= 0) break;
 
-      dirX = dirX * inertia - gx * (1 - inertia);
-      dirY = dirY * inertia - gy * (1 - inertia);
-      const len = Math.hypot(dirX, dirY);
-      if (len < 1e-5) {
-        const ang = rng.nextFloat() * Math.PI * 2;
+      dirX = dirX * inertia - gx * oneMinusInertia;
+      dirY = dirY * inertia - gy * oneMinusInertia;
+      const lenSq = dirX * dirX + dirY * dirY;
+      if (lenSq < 1e-10) {
+        const ang = rng.nextFloat() * 6.283185307179586;
         dirX = Math.cos(ang);
         dirY = Math.sin(ang);
       } else {
-        dirX /= len;
-        dirY /= len;
+        const invLen = 1 / Math.sqrt(lenSq);
+        dirX *= invLen;
+        dirY *= invLen;
       }
 
       const nx = px + dirX;
@@ -133,45 +112,70 @@ export function applyDropletErosion(
       // Entering sea/shoreline: deposit alluvial delta and terminate droplet
       if (newH <= 0) {
         if (carriedSed > 0) {
-          const dep = Math.min(8, carriedSed * 0.65);
-          depositAt(i00, dep * (1 - fx) * (1 - fy));
-          depositAt(i10, dep * fx * (1 - fy));
-          depositAt(i01, dep * (1 - fx) * fy);
-          depositAt(i11, dep * fx * fy);
+          const dep = carriedSed * 0.65 < 8 ? carriedSed * 0.65 : 8;
+          const d00 = dep * ifx * ify;
+          const d10 = dep * fx * ify;
+          const d01 = dep * ifx * fy;
+          const d11 = dep * fx * fy;
+          sedimentMeters[i00] += d00; elev[i00] += d00;
+          sedimentMeters[i10] += d10; elev[i10] += d10;
+          sedimentMeters[i01] += d01; elev[i01] += d01;
+          sedimentMeters[i11] += d11; elev[i11] += d11;
         }
         break;
       }
 
       const deltaH = newH - oldH;
-      const capacity = Math.max(-deltaH, minSlopeM) * speed * water * capacityFactor;
+      const slopeVal = -deltaH > minSlopeM ? -deltaH : minSlopeM;
+      const capacity = slopeVal * speed * water * capacityFactor;
 
       if (carriedSed > capacity || deltaH > 0) {
         const dep = deltaH > 0
-          ? Math.min(deltaH, carriedSed)
+          ? (deltaH < carriedSed ? deltaH : carriedSed)
           : (carriedSed - capacity) * depositSpeed;
-        carriedSed = Math.max(0, carriedSed - dep);
-        depositAt(i00, dep * (1 - fx) * (1 - fy));
-        depositAt(i10, dep * fx * (1 - fy));
-        depositAt(i01, dep * (1 - fx) * fy);
-        depositAt(i11, dep * fx * fy);
+        if (dep > 0) {
+          carriedSed -= dep;
+          if (carriedSed < 0) carriedSed = 0;
+          const d00 = dep * ifx * ify;
+          const d10 = dep * fx * ify;
+          const d01 = dep * ifx * fy;
+          const d11 = dep * fx * fy;
+          sedimentMeters[i00] += d00; elev[i00] += d00;
+          sedimentMeters[i10] += d10; elev[i10] += d10;
+          sedimentMeters[i01] += d01; elev[i01] += d01;
+          sedimentMeters[i11] += d11; elev[i11] += d11;
+        }
       } else {
-        const hard = Math.max(0.1, Math.min(1.0, hardness[i00] || 0.5));
+        const hRaw = hardness[i00] || 0.5;
+        const hard = hRaw < 0.1 ? 0.1 : hRaw > 1.0 ? 1.0 : hRaw;
         const rockFactor = Math.pow(1.18 - hard, 1.45);
-        const rawErode = (capacity - carriedSed) * erodeSpeed * rockFactor;
-        const erodeAmt = Math.max(0, Math.min(rawErode, -deltaH * 0.85, maxErodePerStep));
+        let erodeAmt = (capacity - carriedSed) * erodeSpeed * rockFactor;
+        const capH = -deltaH * 0.85;
+        if (erodeAmt > capH) erodeAmt = capH;
+        if (erodeAmt > maxErodePerStep) erodeAmt = maxErodePerStep;
 
         if (erodeAmt > 1e-4) {
           for (let b = 0; b < 9; b++) {
-            const br = row + BRUSH_DR[b];
-            const bc = col + BRUSH_DC[b];
-            erodeCell(br * N + bc, erodeAmt * BRUSH_W[b]);
+            const cIdx = (row + BRUSH_DR[b]) * N + (col + BRUSH_DC[b]);
+            const amt = erodeAmt * BRUSH_W[b];
+            const sed = sedimentMeters[cIdx];
+            if (sed >= amt) {
+              sedimentMeters[cIdx] = sed - amt;
+            } else {
+              sedimentMeters[cIdx] = 0;
+              bedrockMeters[cIdx] -= amt - sed;
+            }
+            elev[cIdx] -= amt;
           }
           carriedSed += erodeAmt;
         }
       }
 
-      speed = Math.sqrt(Math.max(0.05, speed * speed + Math.max(-15, Math.min(40, -deltaH * 0.2))));
-      water *= 1 - evaporateSpeed;
+      const accel = -deltaH * 0.2;
+      const clampedAccel = accel < -15 ? -15 : accel > 40 ? 40 : accel;
+      const sp2 = speed * speed + clampedAccel;
+      speed = Math.sqrt(sp2 > 0.05 ? sp2 : 0.05);
+      water *= evaporateFactor;
       if (water < 0.04) break;
       px = nx;
       py = ny;
@@ -206,7 +210,7 @@ export function applyRegionFluvialAndThermalErosion(
   const dSed = new Float32Array(cellCount);
 
   for (let pass = 0; pass < passes; pass++) {
-    const hydro = computeRegionHydrology(work, profile);
+    const hydro = computeRegionHydrology(work, profile, false);
     const { receiver, topoOrder } = hydro;
 
     for (let i = 0; i < cellCount; i++) {
@@ -287,31 +291,29 @@ export function applyRegionFluvialAndThermalErosion(
           const n1 = idx + N;
           const n2 = idx - 1;
           const n3 = idx + 1;
-          const neighbors = [n0, n1, n2, n3];
 
-          let maxDiff = 0;
-          let sumExcess = 0;
-          for (let m = 0; m < 4; m++) {
-            const diff = h - elev[neighbors[m]];
-            if (diff > talusH) {
-              const ex = diff - talusH;
-              sumExcess += ex;
-              if (ex > maxDiff) maxDiff = ex;
-            }
-          }
+          const d0 = h - elev[n0] - talusH;
+          const d1 = h - elev[n1] - talusH;
+          const d2 = h - elev[n2] - talusH;
+          const d3 = h - elev[n3] - talusH;
+
+          const e0 = d0 > 0 ? d0 : 0;
+          const e1 = d1 > 0 ? d1 : 0;
+          const e2 = d2 > 0 ? d2 : 0;
+          const e3 = d3 > 0 ? d3 : 0;
+          const sumExcess = e0 + e1 + e2 + e3;
           if (sumExcess > 0) {
-            const moveTotal = Math.min(maxDiff * 0.5, sumExcess * 0.25) * rate;
+            const maxEx = Math.max(e0, e1, e2, e3);
+            const moveTotal = Math.min(maxEx * 0.5, sumExcess * 0.25) * rate;
             const curSed = sedimentMeters[idx];
             const fromSed = Math.min(curSed, moveTotal);
             dSed[idx] -= fromSed;
             dBed[idx] -= moveTotal - fromSed;
-            for (let m = 0; m < 4; m++) {
-              const nb = neighbors[m];
-              const diff = h - elev[nb];
-              if (diff > talusH) {
-                dSed[nb] += moveTotal * ((diff - talusH) / sumExcess);
-              }
-            }
+            const invSum = moveTotal / sumExcess;
+            if (e0 > 0) dSed[n0] += e0 * invSum;
+            if (e1 > 0) dSed[n1] += e1 * invSum;
+            if (e2 > 0) dSed[n2] += e2 * invSum;
+            if (e3 > 0) dSed[n3] += e3 * invSum;
           }
         }
       }
