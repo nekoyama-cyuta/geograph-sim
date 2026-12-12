@@ -1,0 +1,531 @@
+import { getLocalTangentBasis } from '../math/geodesicGrid';
+import { createSphericalNoise } from '../math/sphericalNoise';
+import type { GeodesicGrid, PlanetGridState } from '../worldview/types';
+import type { RegionRequest, RegionWorkGrid } from './types';
+
+interface CubeTriangleIndex {
+  readonly gridSize: number;
+  readonly bucketOffsets: Uint32Array;
+  readonly bucketTris: Uint32Array;
+  readonly triInvVol: Float32Array;
+}
+
+const spatialIndexCache = new WeakMap<GeodesicGrid, CubeTriangleIndex>();
+
+function projectToCubeFace(x: number, y: number, z: number): [number, number, number] {
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  if (ax >= ay && ax >= az) {
+    if (x >= 0) return [0, -z / (ax || 1), y / (ax || 1)];
+    return [1, z / (ax || 1), y / (ax || 1)];
+  }
+  if (ay >= ax && ay >= az) {
+    if (y >= 0) return [2, x / (ay || 1), -z / (ay || 1)];
+    return [3, x / (ay || 1), z / (ay || 1)];
+  }
+  if (z >= 0) return [4, x / (az || 1), y / (az || 1)];
+  return [5, -x / (az || 1), y / (az || 1)];
+}
+
+function getCubeTriangleIndex(grid: GeodesicGrid): CubeTriangleIndex {
+  const cached = spatialIndexCache.get(grid);
+  if (cached) return cached;
+
+  const G = 16;
+  const numBuckets = 6 * G * G;
+  const triCount = grid.triangles.length / 3;
+  const triInvVol = new Float32Array(triCount);
+
+  const buckets: number[][] = Array.from({ length: numBuckets }, () => []);
+  const { nx, ny, nz, triangles } = grid;
+
+  const addToFaceBucket = (triIdx: number, face: number, u: number, v: number): void => {
+    const bu = Math.max(0, Math.min(G - 1, Math.floor((u + 1) * 0.5 * G)));
+    const bv = Math.max(0, Math.min(G - 1, Math.floor((v + 1) * 0.5 * G)));
+    // Register into a 3x3 neighborhood around (bu, bv) on that face to cover cross-boundary triangles
+    const u0 = Math.max(0, bu - 1);
+    const u1 = Math.min(G - 1, bu + 1);
+    const v0 = Math.max(0, bv - 1);
+    const v1 = Math.min(G - 1, bv + 1);
+    for (let j = v0; j <= v1; j++) {
+      for (let i = u0; i <= u1; i++) {
+        const bIdx = face * G * G + j * G + i;
+        const arr = buckets[bIdx];
+        if (arr.length === 0 || arr[arr.length - 1] !== triIdx) {
+          arr.push(triIdx);
+        }
+      }
+    }
+  };
+
+  for (let t = 0; t < triCount; t++) {
+    const a = triangles[t * 3];
+    const b = triangles[t * 3 + 1];
+    const c = triangles[t * 3 + 2];
+
+    const ax = nx[a], ay = ny[a], az = nz[a];
+    const bx = nx[b], by = ny[b], bz = nz[b];
+    const cx = nx[c], cy = ny[c], cz = nz[c];
+
+    const bcx = by * cz - bz * cy;
+    const bcy = bz * cx - bx * cz;
+    const bcz = bx * cy - by * cx;
+    const vol = ax * bcx + ay * bcy + az * bcz;
+    triInvVol[t] = Math.abs(vol) > 1e-12 ? 1 / vol : 0;
+
+    // Register centroid + all 3 vertices into cube-face buckets
+    const mx = ax + bx + cx;
+    const my = ay + by + cy;
+    const mz = az + bz + cz;
+    const [fm, um, vm] = projectToCubeFace(mx, my, mz);
+    addToFaceBucket(t, fm, um, vm);
+
+    const verts: ReadonlyArray<[number, number, number]> = [
+      [ax, ay, az],
+      [bx, by, bz],
+      [cx, cy, cz],
+    ];
+    for (let k = 0; k < 3; k++) {
+      const [fv, uv, vv] = projectToCubeFace(verts[k][0], verts[k][1], verts[k][2]);
+      addToFaceBucket(t, fv, uv, vv);
+    }
+  }
+
+  const bucketOffsets = new Uint32Array(numBuckets + 1);
+  let totalEntries = 0;
+  for (let b = 0; b < numBuckets; b++) {
+    bucketOffsets[b] = totalEntries;
+    totalEntries += buckets[b].length;
+  }
+  bucketOffsets[numBuckets] = totalEntries;
+
+  const bucketTris = new Uint32Array(totalEntries);
+  for (let b = 0; b < numBuckets; b++) {
+    const arr = buckets[b];
+    const off = bucketOffsets[b];
+    for (let k = 0; k < arr.length; k++) {
+      bucketTris[off + k] = arr[k];
+    }
+  }
+
+  const index: CubeTriangleIndex = { gridSize: G, bucketOffsets, bucketTris, triInvVol };
+  spatialIndexCache.set(grid, index);
+  return index;
+}
+
+function testTriangleBarycentric(
+  grid: GeodesicGrid,
+  invVol: number,
+  t: number,
+  px: number,
+  py: number,
+  pz: number,
+  outWeights: [number, number, number],
+): boolean {
+  if (invVol === 0) return false;
+  const a = grid.triangles[t * 3];
+  const b = grid.triangles[t * 3 + 1];
+  const c = grid.triangles[t * 3 + 2];
+
+  const ax = grid.nx[a], ay = grid.ny[a], az = grid.nz[a];
+  const bx = grid.nx[b], by = grid.ny[b], bz = grid.nz[b];
+  const cx = grid.nx[c], cy = grid.ny[c], cz = grid.nz[c];
+
+  // wa = det(p, b, c) / det(a, b, c)
+  const wa = (px * (by * cz - bz * cy) + py * (bz * cx - bx * cz) + pz * (bx * cy - by * cx)) * invVol;
+  if (wa < -2e-4) return false;
+
+  // wb = det(a, p, c) / det(a, b, c)
+  const wb = (ax * (py * cz - pz * cy) + ay * (pz * cx - px * cz) + az * (px * cy - py * cx)) * invVol;
+  if (wb < -2e-4) return false;
+
+  // wc = det(a, b, p) / det(a, b, c)
+  const wc = (ax * (by * pz - bz * py) + ay * (bz * px - bx * pz) + az * (bx * py - by * px)) * invVol;
+  if (wc < -2e-4) return false;
+
+  const ca = Math.max(0, wa);
+  const cb = Math.max(0, wb);
+  const cc = Math.max(0, wc);
+  const sum = ca + cb + cc || 1;
+  outWeights[0] = ca / sum;
+  outWeights[1] = cb / sum;
+  outWeights[2] = cc / sum;
+  return true;
+}
+
+export function regionPointToSphereNormal(
+  centerLat: number,
+  centerLon: number,
+  dxKm: number,
+  dyKm: number,
+  radiusKm: number,
+): [number, number, number] {
+  const cosLat = Math.cos(centerLat);
+  const cx = cosLat * Math.cos(centerLon);
+  const cy = Math.sin(centerLat);
+  const cz = cosLat * Math.sin(centerLon);
+
+  const distKm = Math.hypot(dxKm, dyKm);
+  if (distKm < 1e-6) {
+    return [cx, cy, cz];
+  }
+
+  const { east, north } = getLocalTangentBasis(cx, cy, cz);
+  const ang = distKm / Math.max(100, radiusKm);
+  const sinA = Math.sin(ang);
+  const cosA = Math.cos(ang);
+  const ux = dxKm / distKm;
+  const uy = dyKm / distKm;
+
+  const tx = east[0] * ux + north[0] * uy;
+  const ty = east[1] * ux + north[1] * uy;
+  const tz = east[2] * ux + north[2] * uy;
+
+  let px = cx * cosA + tx * sinA;
+  let py = cy * cosA + ty * sinA;
+  let pz = cz * cosA + tz * sinA;
+  const len = Math.hypot(px, py, pz) || 1;
+  px /= len;
+  py /= len;
+  pz /= len;
+  return [px, py, pz];
+}
+
+function sphereNormalToRegionKm(
+  px: number,
+  py: number,
+  pz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  east: [number, number, number],
+  north: [number, number, number],
+  radiusKm: number,
+): [number, number] | null {
+  const cosAng = px * cx + py * cy + pz * cz;
+  if (cosAng < 0.25) return null; // Far hemisphere
+  const clamped = Math.max(-1, Math.min(1, cosAng));
+  const ang = Math.acos(clamped);
+  if (ang < 1e-7) return [0, 0];
+
+  const tx = px - clamped * cx;
+  const ty = py - clamped * cy;
+  const tz = pz - clamped * cz;
+  const tLen = Math.hypot(tx, ty, tz) || 1;
+  const distKm = ang * radiusKm;
+  const dxKm = ((tx * east[0] + ty * east[1] + tz * east[2]) / tLen) * distKm;
+  const dyKm = ((tx * north[0] + ty * north[1] + tz * north[2]) / tLen) * distKm;
+  return [dxKm, dyKm];
+}
+
+export function projectPlanetToRegionWorkGrid(
+  grid: GeodesicGrid,
+  planet: PlanetGridState,
+  req: RegionRequest,
+): RegionWorkGrid {
+  const resolution = Math.max(16, Math.floor(req.resolution));
+  const haloCells = Math.max(2, Math.floor(req.haloCells));
+  const paddedSize = resolution + 2 * haloCells;
+  const cellCount = paddedSize * paddedSize;
+  const cellSizeKm = req.spanKm / resolution;
+  const radiusKm = grid.radiusKm;
+
+  const nxArr = new Float32Array(cellCount);
+  const nyArr = new Float32Array(cellCount);
+  const nzArr = new Float32Array(cellCount);
+  const baselineL0Elev = new Float32Array(cellCount);
+  const bedrockMeters = new Float32Array(cellCount);
+  const sedimentMeters = new Float32Array(cellCount);
+  const rockType = new Uint8Array(cellCount);
+  const hardness = new Float32Array(cellCount);
+  const volcanism = new Float32Array(cellCount);
+  const upliftRate = new Float32Array(cellCount);
+  const tempC = new Float32Array(cellCount);
+  const baselineL0TempC = new Float32Array(cellCount);
+  const precipMmYr = new Float32Array(cellCount);
+  const baselineL0Precip = new Float32Array(cellCount);
+  const windEast = new Float32Array(cellCount);
+  const windNorth = new Float32Array(cellCount);
+  const boundaryInflow = new Float32Array(cellCount);
+  const inletMask = new Uint8Array(cellCount);
+  const riverCorridorMask = new Float32Array(cellCount);
+
+  const cosLat = Math.cos(req.centerLat);
+  const cx = cosLat * Math.cos(req.centerLon);
+  const cy = Math.sin(req.centerLat);
+  const cz = cosLat * Math.sin(req.centerLon);
+  const { east, north } = getLocalTangentBasis(cx, cy, cz);
+
+  const index = getCubeTriangleIndex(grid);
+  const G = index.gridSize;
+  const halfCenterIdx = (paddedSize - 1) * 0.5;
+  const weights: [number, number, number] = [1, 0, 0];
+  let lastTri = -1;
+
+  for (let row = 0; row < paddedSize; row++) {
+    // Row 0 is northern edge (+dyKm), row paddedSize-1 is southern edge (-dyKm)
+    const dyKm = (halfCenterIdx - row) * cellSizeKm;
+    for (let col = 0; col < paddedSize; col++) {
+      const dxKm = (col - halfCenterIdx) * cellSizeKm;
+      const idx = row * paddedSize + col;
+
+      const distKm = Math.hypot(dxKm, dyKm);
+      let px: number;
+      let py: number;
+      let pz: number;
+      if (distKm < 1e-6) {
+        px = cx;
+        py = cy;
+        pz = cz;
+      } else {
+        const ang = distKm / radiusKm;
+        const sinA = Math.sin(ang);
+        const cosA = Math.cos(ang);
+        const ux = dxKm / distKm;
+        const uy = dyKm / distKm;
+        const tx = east[0] * ux + north[0] * uy;
+        const ty = east[1] * ux + north[1] * uy;
+        const tz = east[2] * ux + north[2] * uy;
+        px = cx * cosA + tx * sinA;
+        py = cy * cosA + ty * sinA;
+        pz = cz * cosA + tz * sinA;
+        const invL = 1 / (Math.hypot(px, py, pz) || 1);
+        px *= invL;
+        py *= invL;
+        pz *= invL;
+      }
+
+      nxArr[idx] = px;
+      nyArr[idx] = py;
+      nzArr[idx] = pz;
+
+      // Locate enclosing L0 geodesic triangle (hot-cache lastTri gives ~96% O(1) hit rate)
+      let foundTri = -1;
+      if (lastTri >= 0 && testTriangleBarycentric(grid, index.triInvVol[lastTri], lastTri, px, py, pz, weights)) {
+        foundTri = lastTri;
+      } else {
+        const [face, u, v] = projectToCubeFace(px, py, pz);
+        const bu = Math.max(0, Math.min(G - 1, Math.floor((u + 1) * 0.5 * G)));
+        const bv = Math.max(0, Math.min(G - 1, Math.floor((v + 1) * 0.5 * G)));
+        const bIdx = face * G * G + bv * G + bu;
+        const start = index.bucketOffsets[bIdx];
+        const end = index.bucketOffsets[bIdx + 1];
+        for (let k = start; k < end; k++) {
+          const t = index.bucketTris[k];
+          if (testTriangleBarycentric(grid, index.triInvVol[t], t, px, py, pz, weights)) {
+            foundTri = t;
+            lastTri = t;
+            break;
+          }
+        }
+      }
+
+      if (foundTri >= 0) {
+        const a = grid.triangles[foundTri * 3];
+        const b = grid.triangles[foundTri * 3 + 1];
+        const c = grid.triangles[foundTri * 3 + 2];
+        const w0 = weights[0];
+        const w1 = weights[1];
+        const w2 = weights[2];
+
+        const bed = planet.bedrockMeters[a] * w0 + planet.bedrockMeters[b] * w1 + planet.bedrockMeters[c] * w2;
+        const sed = Math.max(
+          0,
+          planet.sedimentMeters[a] * w0 + planet.sedimentMeters[b] * w1 + planet.sedimentMeters[c] * w2,
+        );
+        bedrockMeters[idx] = bed;
+        sedimentMeters[idx] = sed;
+        baselineL0Elev[idx] = bed + sed;
+
+        const dominant = w0 >= w1 && w0 >= w2 ? a : w1 >= w2 ? b : c;
+        rockType[idx] = planet.rockType[dominant];
+        hardness[idx] = planet.hardness[a] * w0 + planet.hardness[b] * w1 + planet.hardness[c] * w2;
+        volcanism[idx] = planet.volcanism[a] * w0 + planet.volcanism[b] * w1 + planet.volcanism[c] * w2;
+        upliftRate[idx] = planet.upliftRate[a] * w0 + planet.upliftRate[b] * w1 + planet.upliftRate[c] * w2;
+
+        const tc = planet.tempC[a] * w0 + planet.tempC[b] * w1 + planet.tempC[c] * w2;
+        tempC[idx] = tc;
+        baselineL0TempC[idx] = tc;
+
+        const pr = Math.max(0, planet.precipMmYr[a] * w0 + planet.precipMmYr[b] * w1 + planet.precipMmYr[c] * w2);
+        precipMmYr[idx] = pr;
+        baselineL0Precip[idx] = pr;
+
+        windEast[idx] = planet.windEast[a] * w0 + planet.windEast[b] * w1 + planet.windEast[c] * w2;
+        windNorth[idx] = planet.windNorth[a] * w0 + planet.windNorth[b] * w1 + planet.windNorth[c] * w2;
+      } else {
+        // Rare numerical edge fallback: find nearest L0 vertex
+        let bestV = req.centerCellIndex;
+        let bestDot = -2;
+        for (let vIdx = 0; vIdx < grid.cellCount; vIdx++) {
+          const d = px * grid.nx[vIdx] + py * grid.ny[vIdx] + pz * grid.nz[vIdx];
+          if (d > bestDot) {
+            bestDot = d;
+            bestV = vIdx;
+          }
+        }
+        bedrockMeters[idx] = planet.bedrockMeters[bestV];
+        sedimentMeters[idx] = Math.max(0, planet.sedimentMeters[bestV]);
+        baselineL0Elev[idx] = bedrockMeters[idx] + sedimentMeters[idx];
+        rockType[idx] = planet.rockType[bestV];
+        hardness[idx] = planet.hardness[bestV];
+        volcanism[idx] = planet.volcanism[bestV];
+        upliftRate[idx] = planet.upliftRate[bestV];
+        tempC[idx] = planet.tempC[bestV];
+        baselineL0TempC[idx] = planet.tempC[bestV];
+        precipMmYr[idx] = Math.max(0, planet.precipMmYr[bestV]);
+        baselineL0Precip[idx] = precipMmYr[idx];
+        windEast[idx] = planet.windEast[bestV];
+        windNorth[idx] = planet.windNorth[bestV];
+      }
+    }
+  }
+
+  // Project L0 major rivers into padded L1 plane for valley corridor guidance and halo boundaryInflow
+  const halfPaddedKm = halfCenterIdx * cellSizeKm;
+  const meanderNoise = createSphericalNoise(`${req.seed}:l1-river-meander`);
+
+  for (const river of planet.rivers) {
+    const cells = river.cells;
+    if (cells.length < 2) continue;
+
+    for (let k = 0; k < cells.length - 1; k++) {
+      const cA = cells[k];
+      const cB = cells[k + 1];
+      const pA = sphereNormalToRegionKm(
+        grid.nx[cA], grid.ny[cA], grid.nz[cA],
+        cx, cy, cz, east, north, radiusKm,
+      );
+      const pB = sphereNormalToRegionKm(
+        grid.nx[cB], grid.ny[cB], grid.nz[cB],
+        cx, cy, cz, east, north, radiusKm,
+      );
+      if (!pA || !pB) continue;
+
+      const margin = halfPaddedKm + 40;
+      const minX = Math.min(pA[0], pB[0]);
+      const maxX = Math.max(pA[0], pB[0]);
+      const minY = Math.min(pA[1], pB[1]);
+      const maxY = Math.max(pA[1], pB[1]);
+      if (maxX < -margin || minX > margin || maxY < -margin || minY > margin) continue;
+
+      const segFlow = Math.max(planet.flowAccum[cA], planet.flowAccum[cB], river.maxFlow * 0.25);
+      const flowStrength = Math.min(1, Math.max(0.25, (Math.log10(1 + segFlow) - 4.0) / 2.2));
+      const corridorWidthKm = 10 + 12 * flowStrength;
+      const corridorCells = Math.max(2, Math.ceil(corridorWidthKm / cellSizeKm));
+
+      const segLenKm = Math.hypot(pB[0] - pA[0], pB[1] - pA[1]);
+      const steps = Math.max(4, Math.ceil(segLenKm / Math.max(0.5, cellSizeKm * 0.75)));
+      const perpX = segLenKm > 1e-3 ? -(pB[1] - pA[1]) / segLenKm : 0;
+      const perpY = segLenKm > 1e-3 ? (pB[0] - pA[0]) / segLenKm : 0;
+
+      let prevInside = false;
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        let xKm = pA[0] + (pB[0] - pA[0]) * t;
+        let yKm = pA[1] + (pB[1] - pA[1]) * t;
+
+        // Add subtle organic meander along long 60km L0 chords (pinned to 0 at segment endpoints)
+        const endpointEnv = Math.sin(t * Math.PI);
+        const mx = Math.floor(xKm / cellSizeKm + halfCenterIdx);
+        const my = Math.floor(halfCenterIdx - yKm / cellSizeKm);
+        const sampleCol = Math.max(0, Math.min(paddedSize - 1, mx));
+        const sampleRow = Math.max(0, Math.min(paddedSize - 1, my));
+        const sIdx = sampleRow * paddedSize + sampleCol;
+        const meander = meanderNoise.fbm(nxArr[sIdx], nyArr[sIdx], nzArr[sIdx], 2, 32, 0.5, 2.0);
+        const meanderKm = meander * Math.min(14, segLenKm * 0.22) * endpointEnv;
+        xKm += perpX * meanderKm;
+        yKm += perpY * meanderKm;
+
+        const colF = xKm / cellSizeKm + halfCenterIdx;
+        const rowF = halfCenterIdx - yKm / cellSizeKm;
+        const inside = colF >= 0 && colF <= paddedSize - 1 && rowF >= 0 && rowF <= paddedSize - 1;
+
+        if (inside) {
+          const col = Math.round(colF);
+          const row = Math.round(rowF);
+
+          // Detect L0 river entering the halo perimeter from outside -> inject boundaryInflow
+          if (!prevInside && s > 0) {
+            const clampedCol = Math.max(0, Math.min(paddedSize - 1, col));
+            const clampedRow = Math.max(0, Math.min(paddedSize - 1, row));
+            // Snap inlet onto perimeter ring (or 1 cell inside) and mark inletMask
+            const bIdx = clampedRow * paddedSize + clampedCol;
+            if (segFlow > boundaryInflow[bIdx]) {
+              boundaryInflow[bIdx] = segFlow;
+            }
+            // Mark small 3x3 inlet guard so Priority-Flood lets inflow drain inward rather than back out the rim
+            for (let dr = -1; dr <= 1; dr++) {
+              for (let dc = -1; dc <= 1; dc++) {
+                const rr = clampedRow + dr;
+                const cc = clampedCol + dc;
+                if (rr >= 0 && rr < paddedSize && cc >= 0 && cc < paddedSize) {
+                  inletMask[rr * paddedSize + cc] = 1;
+                }
+              }
+            }
+          }
+
+          // Paint soft Gaussian valley corridor mask
+          const r0 = Math.max(0, row - corridorCells);
+          const r1 = Math.min(paddedSize - 1, row + corridorCells);
+          const c0 = Math.max(0, col - corridorCells);
+          const c1 = Math.min(paddedSize - 1, col + corridorCells);
+          const invW2 = 1 / Math.max(1, corridorWidthKm * corridorWidthKm * 0.45);
+          for (let rr = r0; rr <= r1; rr++) {
+            const dY = (rr - rowF) * cellSizeKm;
+            for (let cc = c0; cc <= c1; cc++) {
+              const dX = (cc - colF) * cellSizeKm;
+              const d2 = dX * dX + dY * dY;
+              const w = Math.exp(-d2 * invW2) * flowStrength;
+              const ci = rr * paddedSize + cc;
+              if (w > riverCorridorMask[ci]) {
+                riverCorridorMask[ci] = w;
+              }
+            }
+          }
+        }
+        prevInside = inside;
+      }
+    }
+  }
+
+  return {
+    resolution,
+    haloCells,
+    paddedSize,
+    cellCount,
+    spanKm: req.spanKm,
+    cellSizeKm,
+    radiusKm,
+    centerCellIndex: req.centerCellIndex,
+    centerLat: req.centerLat,
+    centerLon: req.centerLon,
+    nx: nxArr,
+    ny: nyArr,
+    nz: nzArr,
+    baselineL0Elev,
+    bedrockMeters,
+    sedimentMeters,
+    rockType,
+    hardness,
+    volcanism,
+    upliftRate,
+    tempC,
+    baselineL0TempC,
+    precipMmYr,
+    baselineL0Precip,
+    windEast,
+    windNorth,
+    boundaryInflow,
+    inletMask,
+    riverCorridorMask,
+    flowAccum: new Float32Array(cellCount),
+    waterSurfaceMeters: new Float32Array(cellCount),
+    isLake: new Uint8Array(cellCount),
+    soilMoisture: new Float32Array(cellCount),
+    slopeRad: new Float32Array(cellCount),
+    biomeId: new Uint8Array(cellCount),
+  };
+}
