@@ -64,10 +64,10 @@ export function getLocalTangentBasis(
     ey = 0;
     ez = nx / horiz;
   }
-  // North = n × east (points toward +Y / increasing latitude)
-  let northX = ny * ez - nz * ey;
-  let northY = nz * ex - nx * ez;
-  let northZ = nx * ey - ny * ex;
+  // North = east × n (points toward +Y / increasing latitude)
+  let northX = ey * nz - ez * ny;
+  let northY = ez * nx - ex * nz;
+  let northZ = ex * ny - ey * nx;
   const nLen = Math.hypot(northX, northY, northZ) || 1;
   northX /= nLen;
   northY /= nLen;

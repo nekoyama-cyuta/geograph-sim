@@ -124,17 +124,28 @@ export const platePartitionStage: SimulationStage<PlanetGridState> = {
     let accumLand = 0;
     for (const p of order) {
       const frac = plateArea[p] / totalArea;
-      // Pick plates greedily if adding gets closer to targetLand (ensure at least 1 continental if target >= 0.08)
       const diffBefore = Math.abs(accumLand - targetLand);
       const diffAfter = Math.abs(accumLand + frac - targetLand);
-      if (diffAfter < diffBefore || (accumLand === 0 && targetLand >= 0.08)) {
+      if (diffAfter < diffBefore) {
         isContinental[p] = 1;
         accumLand += frac;
       }
     }
-    // Ensure at least one oceanic plate when targetLand <= 0.92
-    if (targetLand <= 0.92 && isContinental.every((v) => v === 1)) {
-      isContinental[order[order.length - 1]] = 0;
+    // Ensure at least one continental plate when targetLand > 0.02 (pick smallest plate to avoid overshoot)
+    if (targetLand > 0.02 && isContinental.every((v) => v === 0)) {
+      let smallest = 0;
+      for (let p = 1; p < numPlates; p++) {
+        if (plateArea[p] < plateArea[smallest]) smallest = p;
+      }
+      isContinental[smallest] = 1;
+    }
+    // Ensure at least one oceanic plate when targetLand < 0.98 (pick smallest plate)
+    if (targetLand < 0.98 && isContinental.every((v) => v === 1)) {
+      let smallest = 0;
+      for (let p = 1; p < numPlates; p++) {
+        if (plateArea[p] < plateArea[smallest]) smallest = p;
+      }
+      isContinental[smallest] = 0;
     }
 
     // Build PlateInfo table (Euler poles & angular velocities assigned in tectonics stage)

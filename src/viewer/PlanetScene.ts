@@ -34,15 +34,19 @@ export class PlanetScene {
     this.scene.background = new THREE.Color('#060a14');
     this.camera.position.set(0, 0.7, 2.75);
 
-    const sun = new THREE.DirectionalLight('#fff8eb', 2.2);
+    const sun = new THREE.DirectionalLight('#fff8eb', 2.0);
     sun.position.set(4.5, 2.5, 3.5);
     this.scene.add(sun);
 
-    const fill = new THREE.HemisphereLight('#8cb8e8', '#141e33', 0.65);
+    const backFill = new THREE.DirectionalLight('#6b8fc4', 0.72);
+    backFill.position.set(-4.0, -1.5, -3.5);
+    this.scene.add(backFill);
+
+    const fill = new THREE.HemisphereLight('#9ac4f0', '#24344f', 0.88);
     this.scene.add(fill);
 
-    // Semi-transparent specular ocean shell at sea level 0.0m (radius 1.0)
-    const oceanGeo = new THREE.SphereGeometry(PLANET_BASE_RADIUS, 96, 64);
+    // Semi-transparent specular ocean shell slightly inset by geodesic sagitta so low coastal plains never clip
+    const oceanGeo = new THREE.SphereGeometry(PLANET_BASE_RADIUS - 0.0008, 96, 64);
     const oceanMat = new THREE.MeshPhysicalMaterial({
       color: '#114b7a',
       roughness: 0.22,

@@ -24,7 +24,8 @@ function calibrateSeaLevelToTarget(
 
   const currentRatio = totalArea > 0 ? landArea / totalArea : 0;
   const clampedTarget = Math.max(0.02, Math.min(0.98, targetLandRatio));
-  if (Math.abs(currentRatio - clampedTarget) <= 0.055) {
+  const tolerance = Math.min(0.055, clampedTarget * 0.4, (1 - clampedTarget) * 0.4);
+  if (currentRatio > 0 && currentRatio < 1 && Math.abs(currentRatio - clampedTarget) <= tolerance) {
     return;
   }
 
@@ -35,8 +36,7 @@ function calibrateSeaLevelToTarget(
     Math.min(n - 1, Math.floor((1 - clampedTarget) * (n - 1))),
   );
   const shift = -sorted[seaLevelIdx];
-  // Damp shift gently if extreme so oceanic abyssal plains stay realistic
-  const appliedShift = Math.max(-2200, Math.min(2200, shift));
+  const appliedShift = Math.max(-4500, Math.min(4500, shift));
   for (let i = 0; i < n; i++) {
     state.bedrockMeters[i] += appliedShift;
   }

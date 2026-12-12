@@ -35,6 +35,7 @@ export function createSimWorkerClient(): SimWorkerClient {
   const spawnWorker = (): Worker => {
     const w = new Worker(new URL('./sim.worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = (event: MessageEvent<WorkerResponseMessage>) => {
+      if (w !== worker) return;
       const msg = event.data;
       if (msg.requestId !== currentRequestId) {
         // Ignore stale messages from superseded or cancelled jobs
@@ -60,6 +61,7 @@ export function createSimWorkerClient(): SimWorkerClient {
       }
     };
     w.onerror = (e) => {
+      if (w !== worker) return;
       const reject = pendingReject;
       pendingResolve = null;
       pendingReject = null;

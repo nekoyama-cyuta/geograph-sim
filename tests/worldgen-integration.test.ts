@@ -206,4 +206,30 @@ describe('End-to-End L0 Planet Worldgen Verification (Spec §7.2)', () => {
     expect(state.diagnostics!.warnings).toEqual([]);
     expect(elapsedMs).toBeLessThan(5000);
   });
+
+  it('handles extreme slider values (targetLandRatio 0.05/0.95, tectonicActivity 0, epochs 0) cleanly (Review Focus #1)', () => {
+    const grid = getGeodesicGrid(4, 6371);
+
+    const waterWorld: WorldviewProfile = {
+      ...standardFantasyProfile,
+      planetPhysics: { ...standardFantasyProfile.planetPhysics, targetLandRatio: 0.05, plateCount: [6, 8] },
+      erosion: { ...standardFantasyProfile.erosion, epochs: 2 },
+    };
+    const ww = runPlanetPipeline(grid, waterWorld, { seed: 'extreme-water', subdivisionLevel: 4 });
+    assertNumericalSanity(ww);
+    expect(ww.diagnostics!.landRatio).toBeGreaterThan(0.01);
+    expect(ww.diagnostics!.landRatio).toBeLessThan(0.2);
+    expect(ww.diagnostics!.warnings.length).toBeGreaterThan(0);
+
+    const landWorld: WorldviewProfile = {
+      ...standardFantasyProfile,
+      planetPhysics: { ...standardFantasyProfile.planetPhysics, targetLandRatio: 0.95, plateCount: [6, 8], tectonicActivity: 0 },
+      erosion: { ...standardFantasyProfile.erosion, epochs: 0 },
+    };
+    const lw = runPlanetPipeline(grid, landWorld, { seed: 'extreme-land', subdivisionLevel: 4 });
+    assertNumericalSanity(lw);
+    expect(lw.diagnostics!.landRatio).toBeGreaterThan(0.8);
+    expect(lw.diagnostics!.landRatio).toBeLessThan(0.995);
+    expect(lw.diagnostics!.warnings.length).toBeGreaterThan(0);
+  });
 });

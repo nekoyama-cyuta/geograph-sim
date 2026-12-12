@@ -41,7 +41,7 @@ describe('GeodesicGrid and SphericalNoise', () => {
     }
   });
 
-  it('produces finite orthonormal tangent basis at the exact north and south poles (Review Focus #3)', () => {
+  it('produces finite orthonormal tangent basis at poles and points north toward +Y at equator (Review Focus #3)', () => {
     for (const ny of [1, -1]) {
       const { east, north } = getLocalTangentBasis(0, ny, 0);
       expect(east.every(Number.isFinite)).toBe(true);
@@ -51,6 +51,12 @@ describe('GeodesicGrid and SphericalNoise', () => {
       expect(eastLen).toBeCloseTo(1, 5);
       expect(northLen).toBeCloseTo(1, 5);
     }
+
+    // Non-polar points must have north pointing toward +Y (increasing latitude)
+    const eq = getLocalTangentBasis(1, 0, 0);
+    expect(eq.north[1]).toBeCloseTo(1, 5);
+    const mid = getLocalTangentBasis(0, Math.SQRT1_2, Math.SQRT1_2);
+    expect(mid.north[1]).toBeGreaterThan(0.5);
   });
 
   it('evaluates deterministic seamless spherical fBm noise', () => {

@@ -29,6 +29,7 @@ export class AppShell {
   private overlayMode: OverlayMode = 'normal';
   private seed = 'terra-42';
   private subdivisionLevel = 6;
+  private activeGenId = 0;
 
   private statusEl!: HTMLElement;
   private progressBarEl!: HTMLElement;
@@ -137,6 +138,7 @@ export class AppShell {
     });
 
     this.cancelBtn.addEventListener('click', () => {
+      this.activeGenId++;
       this.worker.cancel();
       this.statusEl.textContent = 'キャンセルしました';
       this.cancelBtn.disabled = true;
@@ -186,6 +188,10 @@ export class AppShell {
   }
 
   async generate(): Promise<void> {
+    const genId = ++this.activeGenId;
+    const level = this.subdivisionLevel;
+    const seed = this.seed;
+
     this.cancelBtn.disabled = false;
     this.generateBtn.disabled = true;
     this.progressBarEl.style.width = '5%';
@@ -194,13 +200,15 @@ export class AppShell {
     try {
       const overrides = this.parameterPanel.getOverrides();
       const res = await this.worker.run({
-        params: { seed: this.seed, subdivisionLevel: this.subdivisionLevel },
+        params: { seed, subdivisionLevel: level },
         worldviewId: overrides.worldviewId,
         physicsOverrides: overrides.physicsOverrides,
         erosionOverrides: overrides.erosionOverrides,
       });
+      if (genId !== this.activeGenId) return;
+
       this.currentGrid = getGeodesicGrid(
-        this.subdivisionLevel,
+        level,
         standardFantasyProfile.planetPhysics.radiusKm,
       );
       this.currentState = res.state;
@@ -217,11 +225,14 @@ export class AppShell {
       this.progressBarEl.style.width = '100%';
       this.statusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${this.currentGrid.cellCount.toLocaleString()}セル)`;
     } catch (err) {
+      if (genId !== this.activeGenId) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = msg;
     } finally {
-      this.cancelBtn.disabled = true;
-      this.generateBtn.disabled = false;
+      if (genId === this.activeGenId) {
+        this.cancelBtn.disabled = true;
+        this.generateBtn.disabled = false;
+      }
     }
   }
 }

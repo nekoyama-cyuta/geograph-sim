@@ -36,15 +36,18 @@ export const lithologyStage: SimulationStage<PlanetGridState> = {
       if (volc >= 0.34) {
         // Volcanic arc, hotspot shield, or flood basalt
         rock = RockTypeId.Basalt;
-        hardness = 0.72 + n * 0.08;
+        const base = hardnessByRock[rock] || 0.72;
+        hardness = base + n * 0.08;
       } else if (!isCont) {
         // Oceanic crust is predominantly basaltic; shallow shelves accumulate limestone/sediment
         if (elev > -350 && n > 0.05) {
           rock = RockTypeId.Limestone;
-          hardness = 0.44 + n * 0.08;
+          const base = hardnessByRock[rock] || 0.45;
+          hardness = base + n * 0.08;
         } else {
           rock = RockTypeId.Basalt;
-          hardness = 0.7 + n * 0.08;
+          const base = hardnessByRock[rock] || 0.72;
+          hardness = base + n * 0.08;
         }
       } else if (
         elev > 1650 ||
@@ -53,20 +56,23 @@ export const lithologyStage: SimulationStage<PlanetGridState> = {
       ) {
         // Orogenic mountain cores expose hard metamorphic rock and granitic batholiths
         rock = elev > 2600 || uplift > 165 ? RockTypeId.Metamorphic : RockTypeId.Granite;
-        const base = hardnessByRock[rock] || (rock === RockTypeId.Metamorphic ? 0.9 : 0.84);
+        const base = hardnessByRock[rock] || (rock === RockTypeId.Metamorphic ? 0.9 : 0.85);
         hardness = base + n * 0.06;
       } else if (elev > 550 && n > 0.12) {
         // Exposed continental craton / ancient granite shield
         rock = RockTypeId.Granite;
-        hardness = 0.8 + n * 0.07;
+        const base = hardnessByRock[rock] || 0.85;
+        hardness = base - 0.04 + n * 0.07;
       } else if (elev > -250 && elev < 320 && n > 0.08) {
         // Former shallow marine carbonate / karst shelves
         rock = RockTypeId.Limestone;
-        hardness = 0.45 + n * 0.08;
+        const base = hardnessByRock[rock] || 0.45;
+        hardness = base + n * 0.08;
       } else {
         // Continental basins and lowland sedimentary cover
         rock = RockTypeId.Sedimentary;
-        hardness = 0.34 + n * 0.1;
+        const base = hardnessByRock[rock] || 0.35;
+        hardness = base + n * 0.1;
       }
 
       state.rockType[i] = rock;

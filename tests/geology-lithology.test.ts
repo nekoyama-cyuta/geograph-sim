@@ -61,4 +61,36 @@ describe('Lithology and Isostasy', () => {
     isostasyStage.run(state, ctx);
     expect(state.bedrockMeters.every(Number.isFinite)).toBe(true);
   });
+
+  it('honors custom WorldviewProfile lithology baseHardness for basalt and sedimentary rocks', () => {
+    const grid = getGeodesicGrid(3, 6371);
+    const customProfile = {
+      ...standardFantasyProfile,
+      lithology: standardFantasyProfile.lithology.map((r) => {
+        if (r.id === RockTypeId.Basalt) return { ...r, baseHardness: 0.22 };
+        if (r.id === RockTypeId.Sedimentary) return { ...r, baseHardness: 0.88 };
+        return r;
+      }),
+    };
+    const state = createEmptyPlanetState(grid.cellCount);
+    const ctx = {
+      grid,
+      profile: customProfile,
+      params: { seed: 'litho-custom', subdivisionLevel: 3 },
+      rng: createRng('litho-custom'),
+    };
+    platePartitionStage.run(state, ctx);
+    tectonicsStressStage.run(state, ctx);
+    lithologyStage.run(state, ctx);
+
+    let basaltSum = 0, basaltN = 0, sedSum = 0, sedN = 0;
+    for (let i = 0; i < grid.cellCount; i++) {
+      if (state.rockType[i] === RockTypeId.Basalt) { basaltSum += state.hardness[i]; basaltN++; }
+      if (state.rockType[i] === RockTypeId.Sedimentary) { sedSum += state.hardness[i]; sedN++; }
+    }
+    expect(basaltN).toBeGreaterThan(20);
+    expect(sedN).toBeGreaterThan(20);
+    expect(basaltSum / basaltN).toBeLessThan(0.35);
+    expect(sedSum / sedN).toBeGreaterThan(0.75);
+  });
 });
