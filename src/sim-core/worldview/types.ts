@@ -83,6 +83,7 @@ export interface BiomeRuleDefinition {
   readonly minElevM?: number;
   readonly maxElevM?: number;
   readonly minSoilMoisture?: number;
+  readonly minFlowAccum?: number;
   readonly maxSlopeRad?: number;
   readonly minSlopeRad?: number;
   readonly requiresCoastal?: boolean;

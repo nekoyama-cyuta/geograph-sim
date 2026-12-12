@@ -130,9 +130,10 @@ export const standardFantasyProfile: WorldviewProfile = {
       colorHex: '#4c7a62',
       category: 'special_cold',
       minTempC: 3,
-      minSoilMoisture: 0.78,
+      minSoilMoisture: 0.82,
+      minFlowAccum: 15000,
       maxSlopeRad: 0.012,
-      maxElevM: 600,
+      maxElevM: 350,
     },
     {
       id: BiomeId.CoastalCliff,

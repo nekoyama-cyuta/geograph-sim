@@ -13,12 +13,16 @@ import {
 } from '../viewer/overlays';
 import { createSimWorkerClient } from '../worker/workerClient';
 import { CellInspector } from './CellInspector';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
+import { ParameterPanel } from './ParameterPanel';
 
 export class AppShell {
   private root: HTMLElement;
   private scene = new PlanetScene();
   private worker = createSimWorkerClient();
   private inspector!: CellInspector;
+  private parameterPanel!: ParameterPanel;
+  private diagnosticsPanel!: DiagnosticsPanel;
 
   private currentGrid: GeodesicGrid | null = null;
   private currentState: PlanetGridState | null = null;
@@ -92,6 +96,10 @@ export class AppShell {
     this.scene.onCellPick((cellIdx, isClick) => {
       this.inspector.update(this.currentGrid, this.currentState, standardFantasyProfile, cellIdx, isClick);
     });
+
+    const extraPanels = this.root.querySelector('#ts-extra-panels') as HTMLElement;
+    this.parameterPanel = new ParameterPanel(extraPanels);
+    this.diagnosticsPanel = new DiagnosticsPanel(extraPanels);
 
     this.statusEl = this.root.querySelector('#ts-status') as HTMLElement;
     this.progressBarEl = this.root.querySelector('#ts-progress-bar') as HTMLElement;
@@ -184,9 +192,12 @@ export class AppShell {
     this.statusEl.textContent = 'シミュレーション起動中...';
 
     try {
+      const overrides = this.parameterPanel.getOverrides();
       const res = await this.worker.run({
         params: { seed: this.seed, subdivisionLevel: this.subdivisionLevel },
-        worldviewId: standardFantasyProfile.id,
+        worldviewId: overrides.worldviewId,
+        physicsOverrides: overrides.physicsOverrides,
+        erosionOverrides: overrides.erosionOverrides,
       });
       this.currentGrid = getGeodesicGrid(
         this.subdivisionLevel,
@@ -194,6 +205,7 @@ export class AppShell {
       );
       this.currentState = res.state;
       this.inspector.setPinned(null);
+      this.diagnosticsPanel.update(res.state.diagnostics);
       const colors = computeOverlayColors(
         this.currentGrid,
         this.currentState,

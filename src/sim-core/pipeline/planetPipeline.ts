@@ -1,4 +1,5 @@
 import { createRng } from '../math/prng';
+import { biomeStage } from '../stages/biome/biomeClassifier';
 import { geologicalEpochStage } from '../stages/geology/epochLoop';
 import { isostasyStage } from '../stages/geology/isostasy';
 import { lithologyStage } from '../stages/geology/lithology';
@@ -43,6 +44,7 @@ export function buildDefaultStages(): SimulationStage<PlanetGridState>[] {
     lithologyStage,
     isostasyStage,
     geologicalEpochStage,
+    biomeStage,
   ];
 }
 
