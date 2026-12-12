@@ -1,4 +1,6 @@
 import { createRng } from '../math/prng';
+import { atmosphereStage } from '../stages/climate/atmosphere';
+import { temperatureStage } from '../stages/climate/temperature';
 import { isostasyStage } from '../stages/geology/isostasy';
 import { lithologyStage } from '../stages/geology/lithology';
 import { platePartitionStage } from '../stages/geology/plates';
@@ -36,7 +38,14 @@ export class PipelineCancelledError extends Error {
 }
 
 export function buildDefaultStages(): SimulationStage<PlanetGridState>[] {
-  return [platePartitionStage, tectonicsStressStage, lithologyStage, isostasyStage];
+  return [
+    platePartitionStage,
+    tectonicsStressStage,
+    lithologyStage,
+    isostasyStage,
+    temperatureStage,
+    atmosphereStage,
+  ];
 }
 
 function resolveStages(
