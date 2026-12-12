@@ -1,4 +1,6 @@
 import { createRng } from '../math/prng';
+import { platePartitionStage } from '../stages/geology/plates';
+import { tectonicsStressStage } from '../stages/geology/tectonics';
 import {
   createEmptyPlanetState,
   type GeodesicGrid,
@@ -32,7 +34,7 @@ export class PipelineCancelledError extends Error {
 }
 
 export function buildDefaultStages(): SimulationStage<PlanetGridState>[] {
-  return [];
+  return [platePartitionStage, tectonicsStressStage];
 }
 
 function resolveStages(
