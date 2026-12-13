@@ -288,12 +288,12 @@ export function computeBasinHydrology(
       seenComp[i] = 1;
       compQueue[tail++] = i;
       let precipSum = 0;
-      let maxSpill = spillSurface[i];
+      let minSpill = spillSurface[i];
 
       while (head < tail) {
         const u = compQueue[head++];
         precipSum += work.precipMmYr[u];
-        if (spillSurface[u] > maxSpill) maxSpill = spillSurface[u];
+        if (spillSurface[u] < minSpill) minSpill = spillSurface[u];
         const ur = (u / N) | 0;
         const uc = u - ur * N;
         for (let d = 0; d < 8; d++) {
@@ -312,9 +312,11 @@ export function computeBasinHydrology(
       if (tail >= minLakeCells && avgPrecip >= 280) {
         for (let k = 0; k < tail; k++) {
           const cIdx = compQueue[k];
-          work.isLake[cIdx] = 1;
-          work.waterSurfaceMeters[cIdx] = maxSpill;
-          work.waterDepthMeters[cIdx] = Math.max(0, maxSpill - rawElev[cIdx]);
+          if (rawElev[cIdx] < minSpill - 0.05) {
+            work.isLake[cIdx] = 1;
+            work.waterSurfaceMeters[cIdx] = minSpill;
+            work.waterDepthMeters[cIdx] = minSpill - rawElev[cIdx];
+          }
         }
       }
     }
@@ -410,9 +412,16 @@ export function applyRealWidthRiverChannels(
 
   const bestDepth = new Float32Array(cellCount);
   const bestSurf = new Float32Array(cellCount);
+  const bestDirX = new Float32Array(cellCount);
+  const bestDirZ = new Float32Array(cellCount);
+  const bestFallDrop = new Float32Array(cellCount);
   const isCenterline = new Uint8Array(cellCount);
   const fpWeight = new Float32Array(cellCount);
   const fpTargetElev = new Float32Array(cellCount);
+
+  work.flowDirX.fill(0);
+  work.flowDirZ.fill(0);
+  work.waterfallDropMeters.fill(0);
 
   // Threshold: flowAccum >= 180 ((m/yr)*km^2) ~ 5.7 m^3/s (stream width ~ 17.5 m)
   const FLOW_THRESH = 180;
@@ -430,6 +439,31 @@ export function applyRealWidthRiverChannels(
       const halfWidthM = widthM * 0.5;
       const refSurf = Math.max(0.25, riverRefSurf[idx]);
       isCenterline[idx] = 1;
+
+      // Physical downstream flow direction & knickpoint waterfall detection
+      const rec = receiver[idx];
+      let dirX = 0;
+      let dirZ = 0;
+      let fallDropM = 0;
+      if (rec >= 0) {
+        const rr = (rec / N) | 0;
+        const rc = rec - rr * N;
+        const ddx = rc - c;
+        const ddz = rr - r;
+        const dLen = Math.hypot(ddx, ddz) || 1;
+        dirX = ddx / dLen;
+        dirZ = ddz / dLen;
+        const recSurf = rawElev[rec] <= 0 ? 0 : riverRefSurf[rec];
+        const dropM = Math.max(0, refSurf - recSurf);
+        const distM = dLen * cellSizeM;
+        const slope = dropM / distM;
+        // Steep gorge cataract, hard-rock caprock knickpoint, or sea-cliff waterfall
+        const isSeaCliff = rawElev[rec] <= 0 && refSurf >= 8.0;
+        const isHardCaprock = work.hardness[idx] >= 0.52 && work.hardness[rec] < work.hardness[idx] - 0.06;
+        if (isSeaCliff || (dropM >= 12 && slope >= (isHardCaprock ? 0.16 : 0.22))) {
+          fallDropM = dropM;
+        }
+      }
 
       // Small stream narrower than 0.7 cells still marks its own centerline channel
       const rChan = widthM >= cellSizeM * 0.7 ? Math.min(16, Math.ceil(halfWidthM / cellSizeM)) : 0;
@@ -461,6 +495,11 @@ export function applyRealWidthRiverChannels(
             if (localDepth > bestDepth[j]) {
               bestDepth[j] = localDepth;
               bestSurf[j] = refSurf;
+              bestDirX[j] = dirX;
+              bestDirZ[j] = dirZ;
+            }
+            if (fallDropM > bestFallDrop[j]) {
+              bestFallDrop[j] = fallDropM;
             }
           } else if (rFP > 0 && distM <= fpRadiusM) {
             // Gentle alluvial floodplain overbank zone
@@ -516,9 +555,15 @@ export function applyRealWidthRiverChannels(
         const finalSurf = Math.max(finalElev + Math.min(dChan, 0.45), surf);
         work.waterSurfaceMeters[i] = finalSurf;
         work.waterDepthMeters[i] = Math.max(0, finalSurf - finalElev);
+        work.flowDirX[i] = bestDirX[i];
+        work.flowDirZ[i] = bestDirZ[i];
+        work.waterfallDropMeters[i] = bestFallDrop[i];
       } else if (surf > finalElev + 0.05) {
         work.waterSurfaceMeters[i] = surf;
         work.waterDepthMeters[i] = surf - finalElev;
+        work.flowDirX[i] = bestDirX[i];
+        work.flowDirZ[i] = bestDirZ[i];
+        work.waterfallDropMeters[i] = bestFallDrop[i];
       } else {
         work.waterSurfaceMeters[i] = finalElev;
         work.waterDepthMeters[i] = 0;

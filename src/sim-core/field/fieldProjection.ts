@@ -179,28 +179,63 @@ export function projectBasinToFieldWorkGrid(
       precipMmYr[idx] = pr;
       baselineL2Precip[idx] = pr;
 
-      // Inherit real-width L2 river water depth & surface smoothly via bilinear sample (avoids Catmull-Rom overshoot on riverbanks)
+      // Strictly masked water inheritance: NEVER bilinearly blend Ocean (elev <= 0) or dry land
+      // with inland rivers/lakes! That previously dragged ocean water up coastal hillsides.
       const ixNext = x2;
       const iyNext = y2;
       const ifx = 1 - fx;
       const ify = 1 - fy;
-      const wd =
-        basin.waterDepthMeters[y1 + x1] * ifx * ify +
-        basin.waterDepthMeters[y1 + ixNext] * fx * ify +
-        basin.waterDepthMeters[iyNext + x1] * ifx * fy +
-        basin.waterDepthMeters[iyNext + ixNext] * fx * fy;
-      const ws =
-        basin.waterSurfaceMeters[y1 + x1] * ifx * ify +
-        basin.waterSurfaceMeters[y1 + ixNext] * fx * ify +
-        basin.waterSurfaceMeters[iyNext + x1] * ifx * fy +
-        basin.waterSurfaceMeters[iyNext + ixNext] * fx * fy;
-      inheritedWaterDepth[idx] = wd > 0 ? wd : 0;
-      inheritedWaterSurf[idx] = ws;
-      // Inherit L2 inland lakes strictly (C2 fix) and avoid stamping river corridors onto lakes
-      const lakeNear = basin.isLake[clampIdx(Math.round(vL2), bh) * bw + clampIdx(Math.round(uL2), bw)];
-      inheritedIsLake[idx] = lakeNear;
-      if (wd > 0.15 && lakeNear === 0) {
-        riverCorridorMask[idx] = Math.min(1, wd / 2.5);
+      const c00 = y1 + x1;
+      const c10 = y1 + ixNext;
+      const c01 = iyNext + x1;
+      const c11 = iyNext + ixNext;
+      const w00 = ifx * ify;
+      const w10 = fx * ify;
+      const w01 = ifx * fy;
+      const w11 = fx * fy;
+
+      let riverW = 0;
+      let riverDepthSum = 0;
+      let riverSurfSum = 0;
+      let lakeW = 0;
+      let lakeSurfSum = 0;
+
+      const accumCorner = (ci: number, w: number) => {
+        const pElev = basin.bedrockMeters[ci] + basin.sedimentMeters[ci];
+        if (pElev <= 0.05) return; // Ocean is strictly hydrostatic y=0, never inherited as river/lake!
+        const pDepth = basin.waterDepthMeters[ci];
+        if (pDepth <= 0.08) return; // Dry land never contaminates waterSurfaceMeters!
+        if (basin.isLake[ci] === 1) {
+          lakeW += w;
+          lakeSurfSum += basin.waterSurfaceMeters[ci] * w;
+        } else {
+          riverW += w;
+          riverDepthSum += pDepth * w;
+          riverSurfSum += basin.waterSurfaceMeters[ci] * w;
+        }
+      };
+      accumCorner(c00, w00);
+      accumCorner(c10, w10);
+      accumCorner(c01, w01);
+      accumCorner(c11, w11);
+
+      if (lakeW >= 0.5 && bed + sed > 0.02) {
+        inheritedIsLake[idx] = 1;
+        inheritedWaterSurf[idx] = lakeSurfSum / lakeW;
+        inheritedWaterDepth[idx] = Math.max(0, inheritedWaterSurf[idx] - (bed + sed));
+      } else if (riverW >= 0.45 && bed + sed > 0.02) {
+        const rDepth = riverDepthSum / riverW;
+        const rSurf = riverSurfSum / riverW;
+        inheritedIsLake[idx] = 0;
+        inheritedWaterDepth[idx] = rDepth;
+        inheritedWaterSurf[idx] = rSurf;
+        if (rDepth > 0.15) {
+          riverCorridorMask[idx] = Math.min(1, rDepth / 2.5);
+        }
+      } else {
+        inheritedIsLake[idx] = 0;
+        inheritedWaterDepth[idx] = 0;
+        inheritedWaterSurf[idx] = 0;
       }
 
       // Gently warped categorical rockType so L2 62.5m grid edges never show straight seams
@@ -415,6 +450,9 @@ export function projectBasinToFieldWorkGrid(
     surfaceCover: new Uint8Array(cellCount),
     splatWeights: new Uint8Array(cellCount * 8),
     flowVelocityMs: new Float32Array(cellCount),
+    flowDirX: new Float32Array(cellCount),
+    flowDirZ: new Float32Array(cellCount),
+    waterfallDropMeters: new Float32Array(cellCount),
     rapidFoam: new Float32Array(cellCount),
     wetnessMask: new Float32Array(cellCount),
     walkability: new Uint8Array(cellCount),

@@ -126,6 +126,9 @@ function finalizeWorkGridToBasinState(
   state.waterSurfaceMeters.set(cropFloat32(work.waterSurfaceMeters, P, H, R));
   state.waterDepthMeters.set(cropFloat32(work.waterDepthMeters, P, H, R));
   state.isLake.set(cropUint8(work.isLake, P, H, R));
+  state.flowDirX.set(cropFloat32(work.flowDirX, P, H, R));
+  state.flowDirZ.set(cropFloat32(work.flowDirZ, P, H, R));
+  state.waterfallDropMeters.set(cropFloat32(work.waterfallDropMeters, P, H, R));
   state.soilMoisture.set(cropFloat32(work.soilMoisture, P, H, R));
   state.slopeRad.set(cropFloat32(work.slopeRad, P, H, R));
   state.solarAspect.set(cropFloat32(work.solarAspect, P, H, R));

@@ -45,7 +45,18 @@ export class FieldInspector {
     const wd = state.waterDepthMeters[idx];
     const vel = state.flowVelocityMs[idx];
     const foam = state.rapidFoam[idx];
+    const fallDrop = state.waterfallDropMeters[idx] ?? 0;
     const wet = state.wetnessMask[idx];
+    const waterLabel =
+      elev <= 0
+        ? `海 (0.0 m水平 · 水深 ${wd.toFixed(1)} m)`
+        : fallDrop > 0
+          ? `滝 (落差 ${fallDrop.toFixed(1)} m · ${vel.toFixed(1)} m/s)`
+          : state.isLake[idx] === 1
+            ? `内陸湖 (水深 ${wd.toFixed(2)} m)`
+            : wd > 0.05
+              ? `${vel > 1.8 ? '急流・瀬' : '河川'} (${wd.toFixed(2)} m · ${vel.toFixed(2)} m/s · 泡${Math.round(foam * 100)}%)`
+              : '乾燥（水深 0 m）';
     const slopeDeg = (state.slopeRad[idx] * 180) / Math.PI;
     const asp = state.solarAspect[idx];
     const aspLabel = asp > 0.15 ? '日向' : asp < -0.15 ? '日陰' : '中立';
@@ -69,8 +80,8 @@ export class FieldInspector {
         <span class="ts-kv-val">${elev.toFixed(2)} m (+${sediment.toFixed(2)} m)</span>
         <span class="ts-kv-key">歩行性 / 移動コスト</span>
         <span class="ts-kv-val">${walkName} (${costLabel})</span>
-        <span class="ts-kv-key">水深 / 流速・白泡</span>
-        <span class="ts-kv-val">${wd > 0.05 ? `${wd.toFixed(2)} m` : '0 m'} / ${vel > 0.05 ? `${vel.toFixed(2)} m/s (${Math.round(foam * 100)}%)` : '-'}</span>
+        <span class="ts-kv-key">水域・流速・滝</span>
+        <span class="ts-kv-val">${waterLabel}</span>
         <span class="ts-kv-key">水際湿潤 / 土壌水分</span>
         <span class="ts-kv-val">${Math.round(wet * 100)}% / ${Math.round(state.soilMoisture[idx] * 100)}%</span>
         <span class="ts-kv-key">傾斜角 / 斜面日射</span>

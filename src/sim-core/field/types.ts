@@ -101,6 +101,9 @@ export interface FieldGridState {
   readonly surfaceCover: Uint8Array;
   readonly splatWeights: Uint8Array; // 8 * cellCount, normalized 0..255 summing to 255 per cell
   readonly flowVelocityMs: Float32Array;
+  readonly flowDirX: Float32Array;
+  readonly flowDirZ: Float32Array;
+  readonly waterfallDropMeters: Float32Array;
   readonly rapidFoam: Float32Array;
   readonly wetnessMask: Float32Array;
   readonly walkability: Uint8Array;
@@ -153,6 +156,9 @@ export interface FieldWorkGrid {
   readonly surfaceCover: Uint8Array;
   readonly splatWeights: Uint8Array;
   readonly flowVelocityMs: Float32Array;
+  readonly flowDirX: Float32Array;
+  readonly flowDirZ: Float32Array;
+  readonly waterfallDropMeters: Float32Array;
   readonly rapidFoam: Float32Array;
   readonly wetnessMask: Float32Array;
   readonly walkability: Uint8Array;
@@ -209,6 +215,9 @@ export function createEmptyFieldState(
     surfaceCover: new Uint8Array(cellCount),
     splatWeights: new Uint8Array(cellCount * 8),
     flowVelocityMs: new Float32Array(cellCount),
+    flowDirX: new Float32Array(cellCount),
+    flowDirZ: new Float32Array(cellCount),
+    waterfallDropMeters: new Float32Array(cellCount),
     rapidFoam: new Float32Array(cellCount),
     wetnessMask: new Float32Array(cellCount),
     walkability: new Uint8Array(cellCount),
@@ -242,6 +251,9 @@ export function collectFieldTransferableBuffers(state: FieldGridState): ArrayBuf
   add(state.surfaceCover);
   add(state.splatWeights);
   add(state.flowVelocityMs);
+  add(state.flowDirX);
+  add(state.flowDirZ);
+  add(state.waterfallDropMeters);
   add(state.rapidFoam);
   add(state.wetnessMask);
   add(state.walkability);

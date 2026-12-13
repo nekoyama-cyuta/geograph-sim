@@ -240,25 +240,60 @@ export function projectFieldToCloseupWorkGrid(
       precipMmYr[idx] = pr;
       baselinePrecip[idx] = pr;
 
+      // Strictly masked water inheritance: never blend Ocean (elev <= 0) or dry banks with inland rivers/lakes!
       const ifx = 1 - fx;
       const ify = 1 - fy;
-      const wd =
-        field.waterDepthMeters[y1 + x1] * ifx * ify +
-        field.waterDepthMeters[y1 + x2] * fx * ify +
-        field.waterDepthMeters[y2 + x1] * ifx * fy +
-        field.waterDepthMeters[y2 + x2] * fx * fy;
-      const ws =
-        field.waterSurfaceMeters[y1 + x1] * ifx * ify +
-        field.waterSurfaceMeters[y1 + x2] * fx * ify +
-        field.waterSurfaceMeters[y2 + x1] * ifx * fy +
-        field.waterSurfaceMeters[y2 + x2] * fx * fy;
-      inheritedWaterDepth[idx] = wd > 0 ? wd : 0;
-      inheritedWaterSurf[idx] = ws;
+      const c00 = y1 + x1;
+      const c10 = y1 + x2;
+      const c01 = y2 + x1;
+      const c11 = y2 + x2;
+      const w00 = ifx * ify;
+      const w10 = fx * ify;
+      const w01 = ifx * fy;
+      const w11 = fx * fy;
 
-      const lakeNear = field.isLake[clampIdx(Math.round(vL3), fh) * fw + clampIdx(Math.round(uL3), fw)];
-      inheritedIsLake[idx] = lakeNear;
-      if (wd > 0.12 && lakeNear === 0) {
-        riverCorridorMask[idx] = Math.min(1, wd / 1.8);
+      let riverW = 0;
+      let riverDepthSum = 0;
+      let riverSurfSum = 0;
+      let lakeW = 0;
+      let lakeSurfSum = 0;
+
+      const accumCorner = (ci: number, w: number) => {
+        const pElev = field.bedrockMeters[ci] + field.sedimentMeters[ci];
+        if (pElev <= 0.05) return;
+        const pDepth = field.waterDepthMeters[ci];
+        if (pDepth <= 0.08) return;
+        if (field.isLake[ci] === 1) {
+          lakeW += w;
+          lakeSurfSum += field.waterSurfaceMeters[ci] * w;
+        } else {
+          riverW += w;
+          riverDepthSum += pDepth * w;
+          riverSurfSum += field.waterSurfaceMeters[ci] * w;
+        }
+      };
+      accumCorner(c00, w00);
+      accumCorner(c10, w10);
+      accumCorner(c01, w01);
+      accumCorner(c11, w11);
+
+      if (lakeW >= 0.5 && bed + sed > 0.02) {
+        inheritedIsLake[idx] = 1;
+        inheritedWaterSurf[idx] = lakeSurfSum / lakeW;
+        inheritedWaterDepth[idx] = Math.max(0, inheritedWaterSurf[idx] - (bed + sed));
+      } else if (riverW >= 0.45 && bed + sed > 0.02) {
+        const rDepth = riverDepthSum / riverW;
+        const rSurf = riverSurfSum / riverW;
+        inheritedIsLake[idx] = 0;
+        inheritedWaterDepth[idx] = rDepth;
+        inheritedWaterSurf[idx] = rSurf;
+        if (rDepth > 0.12) {
+          riverCorridorMask[idx] = Math.min(1, rDepth / 1.8);
+        }
+      } else {
+        inheritedIsLake[idx] = 0;
+        inheritedWaterDepth[idx] = 0;
+        inheritedWaterSurf[idx] = 0;
       }
 
       const wX = warpNoise.sample3D(px * wf1, py * wf1, pz * wf1);
@@ -470,6 +505,9 @@ export function projectFieldToCloseupWorkGrid(
     surfaceCover: new Uint8Array(cellCount),
     splatWeights: new Uint8Array(cellCount * 8),
     flowVelocityMs: new Float32Array(cellCount),
+    flowDirX: new Float32Array(cellCount),
+    flowDirZ: new Float32Array(cellCount),
+    waterfallDropMeters: new Float32Array(cellCount),
     rapidFoam: new Float32Array(cellCount),
     wetnessMask: new Float32Array(cellCount),
     walkability: new Uint8Array(cellCount),
@@ -656,6 +694,9 @@ export function runCloseupPipeline(
   state.surfaceCover.set(cropUint8(work.surfaceCover, P, H, R));
   state.splatWeights.set(cropSplat8(work.splatWeights, P, H, R));
   state.flowVelocityMs.set(cropFloat32(work.flowVelocityMs, P, H, R));
+  state.flowDirX.set(cropFloat32(work.flowDirX, P, H, R));
+  state.flowDirZ.set(cropFloat32(work.flowDirZ, P, H, R));
+  state.waterfallDropMeters.set(cropFloat32(work.waterfallDropMeters, P, H, R));
   state.rapidFoam.set(cropFloat32(work.rapidFoam, P, H, R));
   state.wetnessMask.set(cropFloat32(work.wetnessMask, P, H, R));
   state.walkability.set(cropUint8(work.walkability, P, H, R));

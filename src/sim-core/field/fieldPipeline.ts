@@ -115,6 +115,9 @@ export function runFieldPipeline(
   state.surfaceCover.set(cropUint8(work.surfaceCover, P, H, R));
   state.splatWeights.set(cropSplat8(work.splatWeights, P, H, R));
   state.flowVelocityMs.set(cropFloat32(work.flowVelocityMs, P, H, R));
+  state.flowDirX.set(cropFloat32(work.flowDirX, P, H, R));
+  state.flowDirZ.set(cropFloat32(work.flowDirZ, P, H, R));
+  state.waterfallDropMeters.set(cropFloat32(work.waterfallDropMeters, P, H, R));
   state.rapidFoam.set(cropFloat32(work.rapidFoam, P, H, R));
   state.wetnessMask.set(cropFloat32(work.wetnessMask, P, H, R));
   state.walkability.set(cropUint8(work.walkability, P, H, R));

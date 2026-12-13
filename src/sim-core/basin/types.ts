@@ -28,6 +28,23 @@ export interface BasinEvolutionCheckpoint {
   readonly parentTimeHistory?: RegionTimeHistory;
 }
 
+export const WaterBodyKind = {
+  None: 0,
+  Ocean: 1,
+  Lake: 2,
+  River: 3,
+  Waterfall: 4,
+} as const;
+export type WaterBodyKind = (typeof WaterBodyKind)[keyof typeof WaterBodyKind];
+
+export const WATER_BODY_NAMES: Record<number, string> = {
+  [WaterBodyKind.None]: '陸地（乾燥）',
+  [WaterBodyKind.Ocean]: '海（海面 0.0 m）',
+  [WaterBodyKind.Lake]: '内陸湖',
+  [WaterBodyKind.River]: '河川・渓流',
+  [WaterBodyKind.Waterfall]: '滝・急瀑',
+};
+
 export const SurfaceCoverId = {
   Bedrock: 0,
   Talus: 1,
@@ -100,6 +117,9 @@ export interface BasinGridState {
   readonly waterSurfaceMeters: Float32Array;
   readonly waterDepthMeters: Float32Array;
   readonly isLake: Uint8Array;
+  readonly flowDirX: Float32Array;
+  readonly flowDirZ: Float32Array;
+  readonly waterfallDropMeters: Float32Array;
   readonly soilMoisture: Float32Array;
   readonly slopeRad: Float32Array;
   readonly solarAspect: Float32Array;
@@ -151,6 +171,9 @@ export interface BasinWorkGrid {
   readonly waterSurfaceMeters: Float32Array;
   readonly waterDepthMeters: Float32Array;
   readonly isLake: Uint8Array;
+  readonly flowDirX: Float32Array;
+  readonly flowDirZ: Float32Array;
+  readonly waterfallDropMeters: Float32Array;
   readonly soilMoisture: Float32Array;
   readonly slopeRad: Float32Array;
   readonly solarAspect: Float32Array;
@@ -193,6 +216,9 @@ export function createEmptyBasinState(
     waterSurfaceMeters: new Float32Array(cellCount),
     waterDepthMeters: new Float32Array(cellCount),
     isLake: new Uint8Array(cellCount),
+    flowDirX: new Float32Array(cellCount),
+    flowDirZ: new Float32Array(cellCount),
+    waterfallDropMeters: new Float32Array(cellCount),
     soilMoisture: new Float32Array(cellCount),
     slopeRad: new Float32Array(cellCount),
     solarAspect: new Float32Array(cellCount),
@@ -226,6 +252,9 @@ export function collectBasinTransferableBuffers(state: BasinGridState): ArrayBuf
   add(state.waterSurfaceMeters);
   add(state.waterDepthMeters);
   add(state.isLake);
+  add(state.flowDirX);
+  add(state.flowDirZ);
+  add(state.waterfallDropMeters);
   add(state.soilMoisture);
   add(state.slopeRad);
   add(state.solarAspect);

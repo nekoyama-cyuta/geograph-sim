@@ -46,9 +46,20 @@ export class BasinInspector {
     const cumUp = state.cumulativeUpliftMeters[idx] ?? 0;
     const cumEro = state.cumulativeErosionMeters[idx] ?? 0;
     const waterDepth = state.waterDepthMeters[idx];
+    const fallDrop = state.waterfallDropMeters[idx] ?? 0;
     const flow = state.flowAccum[idx];
     const qM3s = flow / 31.5576;
     const riverWidthM = flow >= 180 ? Math.min(1600, Math.max(15, 8 * Math.pow(qM3s, 0.45))) : 0;
+    const waterSummary =
+      elev <= 0
+        ? `海 (0.0 m水平 · 水深 ${waterDepth.toFixed(1)} m)`
+        : fallDrop > 0
+          ? `滝・急瀑 (落差 ${fallDrop.toFixed(1)} m · 幅${Math.round(riverWidthM)} m)`
+          : state.isLake[idx] === 1
+            ? `内陸湖 (水深 ${waterDepth.toFixed(1)} m)`
+            : waterDepth > 0.05
+              ? `河川 (${waterDepth.toFixed(1)} m / 幅 ${Math.round(riverWidthM)} m)`
+              : '0 m / -';
 
     const rockDef = profile.lithology.find((r) => r.id === state.rockType[idx]);
     const biomeDef = profile.biomes.find((b) => b.id === state.biomeId[idx]);
@@ -70,8 +81,8 @@ export class BasinInspector {
         <span class="ts-kv-val">${elev.toFixed(1)} m (+${sediment.toFixed(1)} m)</span>
         <span class="ts-kv-key">累積隆起 / 累積侵食</span>
         <span class="ts-kv-val">${cumUp >= 0 ? '+' : ''}${Math.round(cumUp)} m / -${Math.round(cumEro)} m</span>
-        <span class="ts-kv-key">水深 / 推定川幅</span>
-        <span class="ts-kv-val">${waterDepth > 0.05 ? `${waterDepth.toFixed(1)} m` : '0 m'} / ${riverWidthM > 0 ? `${Math.round(riverWidthM)} m` : '-'}</span>
+        <span class="ts-kv-key">水域・水深 / 滝</span>
+        <span class="ts-kv-val">${waterSummary}</span>
         <span class="ts-kv-key">傾斜角 / 斜面日射</span>
         <span class="ts-kv-val">${slopeDeg.toFixed(1)}° / ${asp >= 0 ? '+' : ''}${asp.toFixed(2)} (${aspLabel})</span>
         <span class="ts-kv-key">岩質・地層 / 硬さ</span>

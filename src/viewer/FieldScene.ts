@@ -6,6 +6,11 @@ import {
   WalkabilityClass,
   type FieldGridState,
 } from '../sim-core/field/types';
+import {
+  createAnimatedWaterMaterial,
+  createWaterfallMistMaterial,
+  type AnimatedWaterUniforms,
+} from './waterShader';
 
 export type FieldCellPickCallback = (cellIndex: number | null, isClick: boolean) => void;
 export type FieldCameraMode = 'orbit' | 'walk';
@@ -32,10 +37,16 @@ export class FieldScene {
   private terrainMat: THREE.MeshStandardMaterial | null = null;
   private skirtMesh: THREE.Mesh | null = null;
   private waterMesh: THREE.Mesh | null = null;
+  private mistPoints: THREE.Points | null = null;
   private vegPoints: THREE.Points | null = null;
   private rockInstanced: THREE.InstancedMesh | null = null;
   private footprintLine: THREE.LineLoop | null = null;
   private footprintSpec: { centerCol: number; centerRow: number; spanKm: number } | null = null;
+
+  private waterUniforms: AnimatedWaterUniforms = {
+    uTime: { value: 0 },
+    uWorldMeters: { value: 1000 },
+  };
 
   private splatTex0: THREE.DataTexture | null = null;
   private splatTex1: THREE.DataTexture | null = null;
@@ -156,6 +167,7 @@ export class FieldScene {
   setWaterVisible(visible: boolean): void {
     this.waterVisible = visible;
     if (this.waterMesh) this.waterMesh.visible = visible;
+    if (this.mistPoints) this.mistPoints.visible = visible;
   }
 
   setPbrMode(usePbr: boolean): void {
@@ -317,17 +329,30 @@ export class FieldScene {
 
     this.walkPos.set((bestC / (W - 1)) * WORLD_SPAN - half, (bestR / (H - 1)) * WORLD_SPAN - half);
 
-    // Aim toward the highest peak or scenic center of the tile
+    // Aim toward the tallest waterfall on the tile if present; otherwise highest peak
     let peakC = W >> 1;
     let peakR = H >> 2;
-    let maxE = -Infinity;
-    for (let r = Math.floor(H * 0.1); r < Math.floor(H * 0.65); r += stride) {
+    let maxFall = 0;
+    for (let r = Math.floor(H * 0.1); r < Math.floor(H * 0.9); r += stride) {
       for (let c = Math.floor(W * 0.1); c < Math.floor(W * 0.9); c += stride) {
-        const e = state.bedrockMeters[r * W + c] + state.sedimentMeters[r * W + c];
-        if (e > maxE) {
-          maxE = e;
+        const drop = state.waterfallDropMeters[r * W + c] ?? 0;
+        if (drop > maxFall) {
+          maxFall = drop;
           peakC = c;
           peakR = r;
+        }
+      }
+    }
+    if (maxFall <= 0) {
+      let maxE = -Infinity;
+      for (let r = Math.floor(H * 0.1); r < Math.floor(H * 0.65); r += stride) {
+        for (let c = Math.floor(W * 0.1); c < Math.floor(W * 0.9); c += stride) {
+          const e = state.bedrockMeters[r * W + c] + state.sedimentMeters[r * W + c];
+          if (e > maxE) {
+            maxE = e;
+            peakC = c;
+            peakR = r;
+          }
         }
       }
     }
@@ -394,6 +419,12 @@ export class FieldScene {
     this.skirtMesh = null;
     this.disposeMesh(this.waterMesh);
     this.waterMesh = null;
+    if (this.mistPoints) {
+      this.scene.remove(this.mistPoints);
+      this.mistPoints.geometry.dispose();
+      (this.mistPoints.material as THREE.Material).dispose();
+      this.mistPoints = null;
+    }
     if (this.vegPoints) {
       this.scene.remove(this.vegPoints);
       this.vegPoints.geometry.dispose();
@@ -740,6 +771,12 @@ export class FieldScene {
   private rebuildWaterSurface(): void {
     this.disposeMesh(this.waterMesh);
     this.waterMesh = null;
+    if (this.mistPoints) {
+      this.scene.remove(this.mistPoints);
+      this.mistPoints.geometry.dispose();
+      (this.mistPoints.material as THREE.Material).dispose();
+      this.mistPoints = null;
+    }
     if (!this.currentState) return;
 
     const state = this.currentState;
@@ -747,30 +784,53 @@ export class FieldScene {
     const H = state.height;
     const scale = this.getHeightScale();
     const half = WORLD_SPAN * 0.5;
-    const isWet = (idx: number) => state.waterDepthMeters[idx] > 0.05;
+    const cellSizeM = Math.max(0.05, state.cellSizeKm * 1000);
+    this.waterUniforms.uWorldMeters.value = state.spanKm * 1000;
+
+    const elevOf = (idx: number): number => state.bedrockMeters[idx] + state.sedimentMeters[idx];
+    const isOcean = (idx: number): boolean => elevOf(idx) <= 0;
+    const isInlandWet = (idx: number): boolean => !isOcean(idx) && state.waterDepthMeters[idx] > 0.05;
 
     const verts: number[] = [];
     const cols: number[] = [];
+    const wdata: number[] = [];
 
-    const waterColor = (idx: number): [number, number, number] => {
-      const e = state.bedrockMeters[idx] + state.sedimentMeters[idx];
+    const oceanColor = (idx: number): [number, number, number] => {
+      const depth = Math.max(0, -elevOf(idx));
+      const foam = state.rapidFoam[idx] ?? 0;
+      const t = Math.min(1, depth / 220);
+      const r = 0.10 - t * 0.05;
+      const g = 0.46 - t * 0.24;
+      const b = 0.68 - t * 0.28;
+      const shoreFoam = Math.max(foam, depth < 0.7 ? (1 - depth / 0.7) * 0.42 : 0);
+      return [
+        r + (0.95 - r) * shoreFoam,
+        g + (0.98 - g) * shoreFoam,
+        b + (1.0 - b) * shoreFoam,
+      ];
+    };
+
+    const inlandColor = (idx: number): [number, number, number] => {
       const depth = state.waterDepthMeters[idx];
       const foam = state.rapidFoam[idx];
-      let r: number, g: number, b: number;
-      if (e <= 0) {
-        const t = Math.min(1, depth / 250);
-        r = 0.10 - t * 0.05;
-        g = 0.46 - t * 0.24;
-        b = 0.68 - t * 0.28;
-      } else {
-        const t = Math.min(1, depth / 5);
-        r = 0.14 - t * 0.06;
-        g = 0.60 - t * 0.16;
-        b = 0.80 - t * 0.10;
-      }
-      // Whitewater rapids foam blend
+      const t = Math.min(1, depth / 5);
+      const r = 0.14 - t * 0.06;
+      const g = 0.60 - t * 0.16;
+      const b = 0.80 - t * 0.10;
       return [r + (0.96 - r) * foam, g + (0.98 - g) * foam, b + (1.0 - b) * foam];
     };
+
+    const pushTri = (
+      ax: number, ay: number, az: number, ca: [number, number, number], da: [number, number, number, number],
+      bx: number, by: number, bz: number, cb: [number, number, number], db: [number, number, number, number],
+      cx: number, cy: number, cz: number, cc: [number, number, number], dc: [number, number, number, number],
+    ) => {
+      verts.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      cols.push(ca[0], ca[1], ca[2], cb[0], cb[1], cb[2], cc[0], cc[1], cc[2]);
+      wdata.push(da[0], da[1], da[2], da[3], db[0], db[1], db[2], db[3], dc[0], dc[1], dc[2], dc[3]);
+    };
+
+    const calmData: [number, number, number, number] = [0, 0, 0, 0];
 
     for (let r = 0; r < H - 1; r++) {
       const z0 = (r / (H - 1)) * WORLD_SPAN - half;
@@ -782,58 +842,176 @@ export class FieldScene {
         const i10 = i00 + 1;
         const i01 = row1 + c;
         const i11 = i01 + 1;
-        const w00 = isWet(i00), w10 = isWet(i10), w01 = isWet(i01), w11 = isWet(i11);
-        if (!w00 && !w10 && !w01 && !w11) continue;
-
-        let sumS = 0, cnt = 0;
-        if (w00) { sumS += state.waterSurfaceMeters[i00]; cnt++; }
-        if (w10) { sumS += state.waterSurfaceMeters[i10]; cnt++; }
-        if (w01) { sumS += state.waterSurfaceMeters[i01]; cnt++; }
-        if (w11) { sumS += state.waterSurfaceMeters[i11]; cnt++; }
-        const avgS = sumS / cnt;
-
-        const y00 = (w00 ? state.waterSurfaceMeters[i00] : avgS) * scale;
-        const y10 = (w10 ? state.waterSurfaceMeters[i10] : avgS) * scale;
-        const y01 = (w01 ? state.waterSurfaceMeters[i01] : avgS) * scale;
-        const y11 = (w11 ? state.waterSurfaceMeters[i11] : avgS) * scale;
         const x0 = (c / (W - 1)) * WORLD_SPAN - half;
         const x1 = ((c + 1) / (W - 1)) * WORLD_SPAN - half;
 
-        const fallbackIdx = w00 ? i00 : w10 ? i10 : w01 ? i01 : i11;
-        const c00 = waterColor(w00 ? i00 : fallbackIdx);
-        const c10 = waterColor(w10 ? i10 : fallbackIdx);
-        const c01 = waterColor(w01 ? i01 : fallbackIdx);
-        const c11 = waterColor(w11 ? i11 : fallbackIdx);
+        // 1. Strictly horizontal Ocean sheet at exact y = 0.0m (never climbs hills or floats!)
+        const o00 = isOcean(i00), o10 = isOcean(i10), o01 = isOcean(i01), o11 = isOcean(i11);
+        if (o00 || o10 || o01 || o11) {
+          const fb = o00 ? i00 : o10 ? i10 : o01 ? i01 : i11;
+          const c00 = oceanColor(o00 ? i00 : fb);
+          const c10 = oceanColor(o10 ? i10 : fb);
+          const c01 = oceanColor(o01 ? i01 : fb);
+          const c11 = oceanColor(o11 ? i11 : fb);
+          pushTri(x0, 0, z0, c00, calmData, x0, 0, z1, c01, calmData, x1, 0, z0, c10, calmData);
+          pushTri(x1, 0, z0, c10, calmData, x0, 0, z1, c01, calmData, x1, 0, z1, c11, calmData);
+        }
 
-        verts.push(x0, y00, z0, x0, y01, z1, x1, y10, z0);
-        cols.push(c00[0], c00[1], c00[2], c01[0], c01[1], c01[2], c10[0], c10[1], c10[2]);
-        verts.push(x1, y10, z0, x0, y01, z1, x1, y11, z1);
-        cols.push(c10[0], c10[1], c10[2], c01[0], c01[1], c01[2], c11[0], c11[1], c11[2]);
+        // 2. Inland Lakes, Flowing Rivers & Waterfalls (anti-overhang guarded!)
+        const w00 = isInlandWet(i00), w10 = isInlandWet(i10), w01 = isInlandWet(i01), w11 = isInlandWet(i11);
+        if (!w00 && !w10 && !w01 && !w11) continue;
+
+        let sumS = 0;
+        let cnt = 0;
+        let minS = Infinity;
+        let maxS = -Infinity;
+        let maxDrop = 0;
+        let anyLake = false;
+        let sumDx = 0;
+        let sumDz = 0;
+        let sumVel = 0;
+
+        const addWet = (idx: number) => {
+          const s = state.waterSurfaceMeters[idx];
+          sumS += s;
+          cnt++;
+          if (s < minS) minS = s;
+          if (s > maxS) maxS = s;
+          const d = state.waterfallDropMeters[idx] ?? 0;
+          if (d > maxDrop) maxDrop = d;
+          if (state.isLake[idx] === 1) anyLake = true;
+          sumDx += state.flowDirX[idx] ?? 0;
+          sumDz += state.flowDirZ[idx] ?? 0;
+          sumVel += state.flowVelocityMs[idx] ?? 0;
+        };
+        if (w00) addWet(i00);
+        if (w10) addWet(i10);
+        if (w01) addWet(i01);
+        if (w11) addWet(i11);
+
+        const avgS = sumS / cnt;
+        const avgVel = sumVel / cnt;
+        const speed01 = Math.min(1, avgVel / 5.5);
+        const dLen = Math.hypot(sumDx, sumDz);
+        const fdx = dLen > 0.05 ? sumDx / dLen : 0;
+        const fdz = dLen > 0.05 ? sumDz / dLen : 0;
+
+        const touchesOcean = o00 || o10 || o01 || o11;
+        const seaCliffFall = touchesOcean && !anyLake && avgS >= 1.2;
+        const internalDrop = maxS - minS;
+        const fall01 = anyLake
+          ? 0
+          : seaCliffFall
+            ? Math.min(1, avgS / 6.0)
+            : maxDrop > 0
+              ? Math.min(1, 0.55 + maxDrop / 8.0)
+              : internalDrop > cellSizeM * 0.34
+                ? Math.min(1, internalDrop / (cellSizeM * 0.85))
+                : 0;
+
+        // Anti-overhang corner elevation: never cantilever water roofs over lower dry land!
+        const resolveCornerY = (idx: number, wet: boolean, ocean: boolean): number => {
+          if (wet) return state.waterSurfaceMeters[idx];
+          if (ocean) return 0;
+          const dryE = elevOf(idx);
+          return dryE >= avgS - 0.06 ? avgS : dryE - 0.08;
+        };
+
+        if (cnt === 1 && !touchesOcean) {
+          let lowerDry = 0;
+          if (!w00 && elevOf(i00) < avgS - 0.25) lowerDry++;
+          if (!w10 && elevOf(i10) < avgS - 0.25) lowerDry++;
+          if (!w01 && elevOf(i01) < avgS - 0.25) lowerDry++;
+          if (!w11 && elevOf(i11) < avgS - 0.25) lowerDry++;
+          if (lowerDry >= 3) continue;
+        }
+
+        const y00 = resolveCornerY(i00, w00, o00) * scale;
+        const y10 = resolveCornerY(i10, w10, o10) * scale;
+        const y01 = resolveCornerY(i01, w01, o01) * scale;
+        const y11 = resolveCornerY(i11, w11, o11) * scale;
+
+        const fallbackIdx = w00 ? i00 : w10 ? i10 : w01 ? i01 : i11;
+        const c00 = inlandColor(w00 ? i00 : fallbackIdx);
+        const c10 = inlandColor(w10 ? i10 : fallbackIdx);
+        const c01 = inlandColor(w01 ? i01 : fallbackIdx);
+        const c11 = inlandColor(w11 ? i11 : fallbackIdx);
+        const flowData: [number, number, number, number] = anyLake ? calmData : [fdx, fdz, speed01, fall01];
+
+        pushTri(x0, y00, z0, c00, flowData, x0, y01, z1, c01, flowData, x1, y10, z0, c10, flowData);
+        pushTri(x1, y10, z0, c10, flowData, x0, y01, z1, c01, flowData, x1, y11, z1, c11, flowData);
       }
     }
 
-    if (verts.length === 0) return;
+    if (verts.length > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+      geo.setAttribute('aWaterData', new THREE.Float32BufferAttribute(wdata, 4));
+      geo.computeVertexNormals();
+      const mat = createAnimatedWaterMaterial(this.waterUniforms, {
+        opacity: 0.80,
+        roughness: 0.12,
+        clearcoat: 0.80,
+        cacheKey: 'terrasim-field-water-v2',
+      });
+      this.waterMesh = new THREE.Mesh(geo, mat);
+      this.waterMesh.renderOrder = 2;
+      this.waterMesh.visible = this.waterVisible;
+      this.scene.add(this.waterMesh);
+    }
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
-    geo.computeVertexNormals();
-    const mat = new THREE.MeshPhysicalMaterial({
-      vertexColors: true,
-      roughness: 0.12,
-      metalness: 0.05,
-      clearcoat: 0.78,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-    });
-    this.waterMesh = new THREE.Mesh(geo, mat);
-    this.waterMesh.renderOrder = 2;
-    this.waterMesh.visible = this.waterVisible;
-    this.scene.add(this.waterMesh);
+    // Build animated rising waterfall mist / splash particles at waterfall lips & plunge pools
+    const mistPos: number[] = [];
+    const mistPhase: number[] = [];
+    const mistSize: number[] = [];
+    const mistRise: number[] = [];
+    const maxParticles = 1200;
+    let seedHash = 0x9e3779b9;
+    const nextRand = (): number => {
+      seedHash = (seedHash ^ (seedHash << 13)) | 0;
+      seedHash = (seedHash ^ (seedHash >>> 17)) | 0;
+      seedHash = (seedHash ^ (seedHash << 5)) | 0;
+      return ((seedHash >>> 0) % 10000) / 10000;
+    };
+
+    const stride = state.spanKm < 0.3 ? 3 : 2;
+    for (let r = 1; r < H - 1 && mistPhase.length < maxParticles; r += stride) {
+      const rowOff = r * W;
+      for (let c = 1; c < W - 1 && mistPhase.length < maxParticles; c += stride) {
+        const idx = rowOff + c;
+        const drop = state.waterfallDropMeters[idx] ?? 0;
+        if (drop < (state.spanKm < 0.3 ? 0.5 : 1.3)) continue;
+        const wx = (c / (W - 1)) * WORLD_SPAN - half;
+        const wz = (r / (H - 1)) * WORLD_SPAN - half;
+        const wy = state.waterSurfaceMeters[idx] * scale;
+        const countHere = Math.min(4, 1 + Math.floor(drop / 2.5));
+        for (let k = 0; k < countHere && mistPhase.length < maxParticles; k++) {
+          const jitter = (cellSizeM * 0.8) * (WORLD_SPAN / (state.spanKm * 1000));
+          mistPos.push(
+            wx + (nextRand() - 0.5) * jitter,
+            wy + nextRand() * 0.004,
+            wz + (nextRand() - 0.5) * jitter,
+          );
+          mistPhase.push(nextRand());
+          mistSize.push(state.spanKm < 0.3 ? 14 + nextRand() * 14 : 8 + nextRand() * 10);
+          mistRise.push(Math.min(0.06, Math.max(0.008, drop * 0.55 * scale)));
+        }
+      }
+    }
+
+    if (mistPhase.length > 0) {
+      const mGeo = new THREE.BufferGeometry();
+      mGeo.setAttribute('position', new THREE.Float32BufferAttribute(mistPos, 3));
+      mGeo.setAttribute('aPhase', new THREE.Float32BufferAttribute(mistPhase, 1));
+      mGeo.setAttribute('aSize', new THREE.Float32BufferAttribute(mistSize, 1));
+      mGeo.setAttribute('aRise', new THREE.Float32BufferAttribute(mistRise, 1));
+      const mMat = createWaterfallMistMaterial(this.waterUniforms.uTime);
+      this.mistPoints = new THREE.Points(mGeo, mMat);
+      this.mistPoints.renderOrder = 3;
+      this.mistPoints.visible = this.waterVisible;
+      this.scene.add(this.mistPoints);
+    }
   }
 
   private rebuildScatterMeshes(): void {
@@ -1169,6 +1347,7 @@ export class FieldScene {
     const now = performance.now();
     const dtSec = Math.min(0.1, Math.max(0.001, (now - this.lastFrameMs) / 1000));
     this.lastFrameMs = now;
+    this.waterUniforms.uTime.value += dtSec;
 
     if (this.cameraMode === 'walk') {
       this.updateWalkMovement(dtSec);

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { BasinEpochPreviewFrame, BasinGridState } from '../sim-core/basin/types';
 import type { BasinOverlayMode } from './basinOverlays';
+import { createAnimatedWaterMaterial, type AnimatedWaterUniforms } from './waterShader';
 
 export type BasinCellPickCallback = (cellIndex: number | null, isClick: boolean) => void;
 export type BasinCameraPreset = 'overhead' | 'valley';
@@ -34,8 +35,13 @@ export class BasinScene {
   private pickCallback: BasinCellPickCallback | null = null;
 
   private animFrameId = 0;
+  private lastFrameMs = 0;
   private active = false;
   private resizeObserver: ResizeObserver | null = null;
+  private waterUniforms: AnimatedWaterUniforms = {
+    uTime: { value: 0 },
+    uWorldMeters: { value: 32000 },
+  };
 
   constructor() {
     this.scene.background = new THREE.Color('#09111f');
@@ -594,8 +600,10 @@ export class BasinScene {
   }
 
   /**
-   * Builds a unified specular water surface covering sea, inland lakes, and real-width river channels.
-   * Only emits quads over wet cells so dry mountains incur zero overdraw.
+   * Builds a physically separated water surface:
+   *  1. Strictly horizontal Ocean mesh at exact y = 0.0m (never slopes or floats over coastal land!)
+   *  2. Inland Lakes (flat), Flowing Rivers (downstream animated shader), and Plunging Waterfalls
+   *     with strict anti-overhang clamping so water never cantilevers into mid-air over lower dry ground.
    */
   private rebuildWaterSurface(): void {
     if (this.waterMesh) {
@@ -611,74 +619,165 @@ export class BasinScene {
     const H = state.height;
     const scale = this.getHeightScale();
     const half = WORLD_SPAN * 0.5;
-    // Always step = 1 so narrow 1-cell rivers at 1024x1024 (31.25m) never fragment (Important #7)
-    const step = 1;
+    const cellSizeM = Math.max(5, state.cellSizeKm * 1000);
+    this.waterUniforms.uWorldMeters.value = state.spanKm * 1000;
 
-    const isWet = (idx: number): boolean => state.waterDepthMeters[idx] > 0.08;
+    const elevOf = (idx: number): number => state.bedrockMeters[idx] + state.sedimentMeters[idx];
+    const isOcean = (idx: number): boolean => elevOf(idx) <= 0;
+    const isInlandWet = (idx: number): boolean => !isOcean(idx) && state.waterDepthMeters[idx] > 0.08;
 
     const verts: number[] = [];
     const cols: number[] = [];
+    const wdata: number[] = [];
 
-    const waterVertexColor = (idx: number): [number, number, number] => {
-      const e = state.bedrockMeters[idx] + state.sedimentMeters[idx];
-      const depth = state.waterDepthMeters[idx];
-      if (e <= 0) {
-        const t = Math.min(1, depth / 600);
-        return [0.10 - t * 0.05, 0.44 - t * 0.24, 0.66 - t * 0.28];
-      }
-      // Inland rivers & lakes: bright glacial/river teal-blue
-      const t = Math.min(1, depth / 10);
-      return [0.16 - t * 0.06, 0.62 - t * 0.16, 0.84 - t * 0.10];
+    const oceanColor = (idx: number): [number, number, number] => {
+      const depth = Math.max(0, -elevOf(idx));
+      const t = Math.min(1, depth / 550);
+      return [0.11 - t * 0.06, 0.46 - t * 0.25, 0.68 - t * 0.29];
     };
 
-    for (let r = 0; r < H - 1; r += step) {
-      const r1 = Math.min(H - 1, r + step);
+    const inlandColor = (idx: number): [number, number, number] => {
+      const depth = state.waterDepthMeters[idx];
+      const drop = state.waterfallDropMeters[idx] ?? 0;
+      const t = Math.min(1, depth / 10);
+      let r = 0.15 - t * 0.06;
+      let g = 0.60 - t * 0.16;
+      let b = 0.83 - t * 0.10;
+      if (drop > 0) {
+        const f = Math.min(1, 0.55 + drop / 35);
+        r = r + (0.95 - r) * f;
+        g = g + (0.98 - g) * f;
+        b = b + (1.0 - b) * f;
+      }
+      return [r, g, b];
+    };
+
+    const pushTri = (
+      ax: number, ay: number, az: number, ca: [number, number, number], da: [number, number, number, number],
+      bx: number, by: number, bz: number, cb: [number, number, number], db: [number, number, number, number],
+      cx: number, cy: number, cz: number, cc: [number, number, number], dc: [number, number, number, number],
+    ) => {
+      verts.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      cols.push(ca[0], ca[1], ca[2], cb[0], cb[1], cb[2], cc[0], cc[1], cc[2]);
+      wdata.push(da[0], da[1], da[2], da[3], db[0], db[1], db[2], db[3], dc[0], dc[1], dc[2], dc[3]);
+    };
+
+    const calmData: [number, number, number, number] = [0, 0, 0, 0];
+
+    for (let r = 0; r < H - 1; r++) {
+      const r1 = r + 1;
       const z0 = (r / (H - 1)) * WORLD_SPAN - half;
       const z1 = (r1 / (H - 1)) * WORLD_SPAN - half;
       const row0 = r * W;
       const row1 = r1 * W;
 
-      for (let c = 0; c < W - 1; c += step) {
-        const c1 = Math.min(W - 1, c + step);
+      for (let c = 0; c < W - 1; c++) {
+        const c1 = c + 1;
         const i00 = row0 + c;
         const i10 = row0 + c1;
         const i01 = row1 + c;
         const i11 = row1 + c1;
-
-        const w00 = isWet(i00);
-        const w10 = isWet(i10);
-        const w01 = isWet(i01);
-        const w11 = isWet(i11);
-        if (!w00 && !w10 && !w01 && !w11) continue;
-
-        // Avoid stretching water ribbons up steep dry cliffs adjacent to narrow rivers
-        let wetSurfSum = 0;
-        let wetCnt = 0;
-        if (w00) { wetSurfSum += state.waterSurfaceMeters[i00]; wetCnt++; }
-        if (w10) { wetSurfSum += state.waterSurfaceMeters[i10]; wetCnt++; }
-        if (w01) { wetSurfSum += state.waterSurfaceMeters[i01]; wetCnt++; }
-        if (w11) { wetSurfSum += state.waterSurfaceMeters[i11]; wetCnt++; }
-        const avgSurf = wetSurfSum / wetCnt;
-
-        // Critical #3 fix: never subtract 0.0002 world units (~2.13m at 1.5x!), which buries shallow rivers.
-        // Wet vertices already satisfy waterSurfaceMeters >= elev + 0.08m; polygonOffset prevents z-fighting.
-        const y00 = (w00 ? state.waterSurfaceMeters[i00] : avgSurf) * scale;
-        const y10 = (w10 ? state.waterSurfaceMeters[i10] : avgSurf) * scale;
-        const y01 = (w01 ? state.waterSurfaceMeters[i01] : avgSurf) * scale;
-        const y11 = (w11 ? state.waterSurfaceMeters[i11] : avgSurf) * scale;
-
         const x0 = (c / (W - 1)) * WORLD_SPAN - half;
         const x1 = (c1 / (W - 1)) * WORLD_SPAN - half;
 
-        const c00 = waterVertexColor(w00 ? i00 : w10 ? i10 : w01 ? i01 : i11);
-        const c10 = waterVertexColor(w10 ? i10 : i00);
-        const c01 = waterVertexColor(w01 ? i01 : i00);
-        const c11 = waterVertexColor(w11 ? i11 : i00);
+        // 1. Strictly horizontal Ocean sheet at exact y = 0.0m (tucks cleanly into rising coast!)
+        const o00 = isOcean(i00), o10 = isOcean(i10), o01 = isOcean(i01), o11 = isOcean(i11);
+        if (o00 || o10 || o01 || o11) {
+          const fb = o00 ? i00 : o10 ? i10 : o01 ? i01 : i11;
+          const c00 = oceanColor(o00 ? i00 : fb);
+          const c10 = oceanColor(o10 ? i10 : fb);
+          const c01 = oceanColor(o01 ? i01 : fb);
+          const c11 = oceanColor(o11 ? i11 : fb);
+          pushTri(x0, 0, z0, c00, calmData, x0, 0, z1, c01, calmData, x1, 0, z0, c10, calmData);
+          pushTri(x1, 0, z0, c10, calmData, x0, 0, z1, c01, calmData, x1, 0, z1, c11, calmData);
+        }
 
-        verts.push(x0, y00, z0, x0, y01, z1, x1, y10, z0);
-        cols.push(c00[0], c00[1], c00[2], c01[0], c01[1], c01[2], c10[0], c10[1], c10[2]);
-        verts.push(x1, y10, z0, x0, y01, z1, x1, y11, z1);
-        cols.push(c10[0], c10[1], c10[2], c01[0], c01[1], c01[2], c11[0], c11[1], c11[2]);
+        // 2. Inland Lakes, Flowing Rivers & Waterfalls (anti-overhang guarded!)
+        const w00 = isInlandWet(i00), w10 = isInlandWet(i10), w01 = isInlandWet(i01), w11 = isInlandWet(i11);
+        if (!w00 && !w10 && !w01 && !w11) continue;
+
+        let wetSurfSum = 0;
+        let wetCnt = 0;
+        let minWetSurf = Infinity;
+        let maxWetSurf = -Infinity;
+        let maxDrop = 0;
+        let anyLake = false;
+        let avgDx = 0;
+        let avgDz = 0;
+        let avgSpeed = 0;
+
+        const addWet = (idx: number) => {
+          const s = state.waterSurfaceMeters[idx];
+          wetSurfSum += s;
+          wetCnt++;
+          if (s < minWetSurf) minWetSurf = s;
+          if (s > maxWetSurf) maxWetSurf = s;
+          const d = state.waterfallDropMeters[idx] ?? 0;
+          if (d > maxDrop) maxDrop = d;
+          if (state.isLake[idx] === 1) anyLake = true;
+          avgDx += state.flowDirX[idx] ?? 0;
+          avgDz += state.flowDirZ[idx] ?? 0;
+          if (state.isLake[idx] === 0 && state.flowAccum[idx] >= 180) {
+            avgSpeed += Math.min(1, 0.25 + Math.log10(1 + state.flowAccum[idx] / 180) * 0.35);
+          }
+        };
+        if (w00) addWet(i00);
+        if (w10) addWet(i10);
+        if (w01) addWet(i01);
+        if (w11) addWet(i11);
+
+        const avgSurf = wetSurfSum / wetCnt;
+        const speed01 = avgSpeed / wetCnt;
+        const dLen = Math.hypot(avgDx, avgDz);
+        const fdx = dLen > 0.05 ? avgDx / dLen : 0;
+        const fdz = dLen > 0.05 ? avgDz / dLen : 0;
+
+        // Check if quad bridges a river/cliff into Ocean or steep drop -> waterfall curtain
+        const touchesOcean = o00 || o10 || o01 || o11;
+        const seaCliffFall = touchesOcean && !anyLake && avgSurf >= 6.0;
+        const internalDrop = maxWetSurf - minWetSurf;
+        const fall01 = anyLake
+          ? 0
+          : seaCliffFall
+            ? Math.min(1, avgSurf / 20)
+            : maxDrop > 0
+              ? Math.min(1, 0.45 + maxDrop / 25)
+              : internalDrop > cellSizeM * 0.26
+                ? Math.min(1, internalDrop / (cellSizeM * 0.6))
+                : 0;
+
+        // Anti-overhang corner elevation: never cantilever water into mid-air above lower dry terrain!
+        const resolveCornerY = (idx: number, wet: boolean, ocean: boolean): number => {
+          if (wet) return state.waterSurfaceMeters[idx];
+          if (ocean) return 0;
+          const dryE = elevOf(idx);
+          return dryE >= avgSurf - 0.1 ? avgSurf : dryE - 0.15;
+        };
+
+        // Skip isolated 1-corner perched quads where all 3 dry neighbors drop steeply away
+        if (wetCnt === 1 && !touchesOcean) {
+          let lowerDry = 0;
+          if (!w00 && elevOf(i00) < avgSurf - 0.4) lowerDry++;
+          if (!w10 && elevOf(i10) < avgSurf - 0.4) lowerDry++;
+          if (!w01 && elevOf(i01) < avgSurf - 0.4) lowerDry++;
+          if (!w11 && elevOf(i11) < avgSurf - 0.4) lowerDry++;
+          if (lowerDry >= 3) continue;
+        }
+
+        const y00 = resolveCornerY(i00, w00, o00) * scale;
+        const y10 = resolveCornerY(i10, w10, o10) * scale;
+        const y01 = resolveCornerY(i01, w01, o01) * scale;
+        const y11 = resolveCornerY(i11, w11, o11) * scale;
+
+        const fb = w00 ? i00 : w10 ? i10 : w01 ? i01 : i11;
+        const c00 = inlandColor(w00 ? i00 : fb);
+        const c10 = inlandColor(w10 ? i10 : fb);
+        const c01 = inlandColor(w01 ? i01 : fb);
+        const c11 = inlandColor(w11 ? i11 : fb);
+        const flowData: [number, number, number, number] = anyLake ? calmData : [fdx, fdz, speed01, fall01];
+
+        pushTri(x0, y00, z0, c00, flowData, x0, y01, z1, c01, flowData, x1, y10, z0, c10, flowData);
+        pushTri(x1, y10, z0, c10, flowData, x0, y01, z1, c01, flowData, x1, y11, z1, c11, flowData);
       }
     }
 
@@ -687,19 +786,14 @@ export class BasinScene {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+    geo.setAttribute('aWaterData', new THREE.Float32BufferAttribute(wdata, 4));
     geo.computeVertexNormals();
 
-    const mat = new THREE.MeshPhysicalMaterial({
-      vertexColors: true,
+    const mat = createAnimatedWaterMaterial(this.waterUniforms, {
+      opacity: 0.78,
       roughness: 0.14,
-      metalness: 0.06,
-      clearcoat: 0.72,
-      transparent: true,
-      opacity: 0.76,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
+      clearcoat: 0.74,
+      cacheKey: 'terrasim-basin-water-v2',
     });
     this.waterMesh = new THREE.Mesh(geo, mat);
     this.waterMesh.renderOrder = 2;
@@ -821,6 +915,10 @@ export class BasinScene {
       return;
     }
     this.animFrameId = requestAnimationFrame(this.animate);
+    const now = performance.now();
+    const dt = this.lastFrameMs > 0 ? Math.min(0.1, (now - this.lastFrameMs) / 1000) : 0.016;
+    this.lastFrameMs = now;
+    this.waterUniforms.uTime.value += dt;
     this.controls?.update();
     if (this.renderer) {
       this.renderer.render(this.scene, this.camera);
