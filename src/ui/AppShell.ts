@@ -1,10 +1,12 @@
 import type * as THREE from 'three';
 import type { BasinGridState, BasinRequest } from '../sim-core/basin/types';
+import type { FieldGridState, FieldRequest } from '../sim-core/field/types';
 import { getGeodesicGrid } from '../sim-core/math/geodesicGrid';
 import type { RegionGridState, RegionRequest } from '../sim-core/region/types';
 import { standardFantasyProfile } from '../sim-core/worldview/standardFantasy';
 import type { GeodesicGrid, PlanetGridState } from '../sim-core/worldview/types';
 import { BasinScene } from '../viewer/BasinScene';
+import { FieldScene } from '../viewer/FieldScene';
 import { PlanetScene } from '../viewer/PlanetScene';
 import { RegionScene } from '../viewer/RegionScene';
 import { buildRiverLinesGroup } from '../viewer/RiverLines';
@@ -13,6 +15,11 @@ import {
   computeBasinOverlayColors,
   type BasinOverlayMode,
 } from '../viewer/basinOverlays';
+import {
+  computeFieldOverlayColors,
+  FIELD_OVERLAY_LABELS,
+  type FieldOverlayMode,
+} from '../viewer/fieldOverlays';
 import {
   buildPlateMotionArrows,
   buildWindArrows,
@@ -30,28 +37,34 @@ import { BasinDiagnosticsPanel } from './BasinDiagnosticsPanel';
 import { BasinInspector } from './BasinInspector';
 import { CellInspector } from './CellInspector';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
+import { FieldDiagnosticsPanel } from './FieldDiagnosticsPanel';
+import { FieldInspector } from './FieldInspector';
 import { ParameterPanel } from './ParameterPanel';
 import { RegionDiagnosticsPanel } from './RegionDiagnosticsPanel';
 import { RegionInspector } from './RegionInspector';
 
-type ViewMode = 'planet' | 'region' | 'basin';
+type ViewMode = 'planet' | 'region' | 'basin' | 'field';
 
 const BASIN_SPAN_KM = 32;
+const FIELD_SPAN_KM = 1.0;
 
 export class AppShell {
   private root: HTMLElement;
   private planetScene = new PlanetScene();
   private regionScene = new RegionScene();
   private basinScene = new BasinScene();
+  private fieldScene = new FieldScene();
   private worker = createSimWorkerClient();
 
   private inspector!: CellInspector;
   private regionInspector!: RegionInspector;
   private basinInspector!: BasinInspector;
+  private fieldInspector!: FieldInspector;
   private parameterPanel!: ParameterPanel;
   private diagnosticsPanel!: DiagnosticsPanel;
   private regionDiagnosticsPanel!: RegionDiagnosticsPanel;
   private basinDiagnosticsPanel!: BasinDiagnosticsPanel;
+  private fieldDiagnosticsPanel!: FieldDiagnosticsPanel;
 
   private viewMode: ViewMode = 'planet';
   private currentGrid: GeodesicGrid | null = null;
@@ -68,6 +81,12 @@ export class AppShell {
   private currentBasinState: BasinGridState | null = null;
   private basinResolution: 512 | 1024 = 512;
   private basinOverlayMode: BasinOverlayMode = 'normal';
+  private selectedBasinCol: number | null = null;
+  private selectedBasinRow: number | null = null;
+
+  private currentFieldState: FieldGridState | null = null;
+  private fieldResolution: 512 | 1024 = 512;
+  private fieldOverlayMode: FieldOverlayMode = 'normal';
 
   private overlayMode: OverlayMode = 'normal';
   private seed = 'terra-42';
@@ -77,13 +96,16 @@ export class AppShell {
   private planetViewportEl!: HTMLElement;
   private regionViewportEl!: HTMLElement;
   private basinViewportEl!: HTMLElement;
+  private fieldViewportEl!: HTMLElement;
   private planetSidebarEl!: HTMLElement;
   private regionSidebarEl!: HTMLElement;
   private basinSidebarEl!: HTMLElement;
+  private fieldSidebarEl!: HTMLElement;
 
   private navPlanetBtn!: HTMLButtonElement;
   private navRegionBtn!: HTMLButtonElement;
   private navBasinBtn!: HTMLButtonElement;
+  private navFieldBtn!: HTMLButtonElement;
 
   private statusEl!: HTMLElement;
   private progressBarEl!: HTMLElement;
@@ -103,6 +125,14 @@ export class AppShell {
   private basinProgressBarEl!: HTMLElement;
   private basinCancelBtn!: HTMLButtonElement;
   private basinGenerateBtn!: HTMLButtonElement;
+  private fieldDrillBtn!: HTMLButtonElement;
+  private fieldDrillInfoEl!: HTMLElement;
+
+  private fieldStatusEl!: HTMLElement;
+  private fieldProgressBarEl!: HTMLElement;
+  private fieldCancelBtn!: HTMLButtonElement;
+  private fieldGenerateBtn!: HTMLButtonElement;
+  private walkHudEl!: HTMLElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -127,12 +157,17 @@ export class AppShell {
         `<button class="ts-overlay-btn ${item.id === this.basinOverlayMode ? 'active' : ''}" data-basin-overlay="${item.id}">${item.label}</button>`,
     ).join('');
 
+    const fieldOverlayButtons = FIELD_OVERLAY_LABELS.map(
+      (item) =>
+        `<button class="ts-overlay-btn ${item.id === this.fieldOverlayMode ? 'active' : ''}" data-field-overlay="${item.id}">${item.label}</button>`,
+    ).join('');
+
     this.root.innerHTML = `
       <div class="ts-layout">
         <aside class="ts-sidebar">
           <div class="ts-header">
             <h1>TerraSim</h1>
-            <span class="ts-badge" id="ts-mode-badge">Phase 2B · L0 惑星</span>
+            <span class="ts-badge" id="ts-mode-badge">Phase 2C · L0 惑星</span>
           </div>
 
           <nav class="ts-breadcrumb" aria-label="階層ナビゲーション">
@@ -141,6 +176,8 @@ export class AppShell {
             <button id="ts-nav-region" class="ts-crumb-btn" disabled>L1 地方</button>
             <span class="ts-crumb-sep">&gt;</span>
             <button id="ts-nav-basin" class="ts-crumb-btn" disabled>L2 盆地</button>
+            <span class="ts-crumb-sep">&gt;</span>
+            <button id="ts-nav-field" class="ts-crumb-btn" disabled>L3 歩行</button>
           </nav>
 
           <div id="ts-planet-sidebar" style="display:flex;flex-direction:column;gap:12px;">
@@ -243,6 +280,12 @@ export class AppShell {
             </section>
 
             <section class="ts-section">
+              <div class="ts-section-title">L3 フィールド・歩行スケール（1 km 四方）</div>
+              <div id="ts-field-drill-info" class="ts-status">L2 地形上の任意地点をクリックして選択してください</div>
+              <button id="ts-field-drill-btn" class="ts-btn ts-btn-primary" disabled>このフィールドを歩行スケール生成（L3 · 1km）</button>
+            </section>
+
+            <section class="ts-section">
               <div class="ts-section-title">L2 レイヤーオーバーレイ</div>
               <div class="ts-overlay-grid" id="ts-basin-overlay-grid">
                 ${basinOverlayButtons}
@@ -250,12 +293,52 @@ export class AppShell {
             </section>
             <div id="ts-basin-extra-panels" style="display:flex;flex-direction:column;gap:12px;"></div>
           </div>
+
+          <div id="ts-field-sidebar" style="display:none;flex-direction:column;gap:12px;">
+            <section class="ts-section">
+              <div class="ts-section-title">L3 フィールド・歩行コントロール</div>
+              <label class="ts-label">解像度（1 km × 1 km）</label>
+              <select id="ts-field-res" class="ts-select">
+                <option value="512" selected>標準 (512×512 · 1.95 m/頂点)</option>
+                <option value="1024">高精細 (1024×1024 · 0.98 m/頂点)</option>
+              </select>
+              <label class="ts-label">標高誇張（1.0x = 実寸歩行比）: <span id="ts-field-exag-val">1.0x</span></label>
+              <input id="ts-field-exag" type="range" min="1" max="3" step="0.25" value="1" />
+              <div class="ts-row">
+                <button id="ts-field-cam-orbit" class="ts-btn ts-btn-secondary" style="flex:1;">俯瞰ビュー</button>
+                <button id="ts-field-cam-walk" class="ts-btn ts-btn-primary" style="flex:1;">🚶 地上歩行 (WASD)</button>
+              </div>
+              <div class="ts-toggle-row">
+                <label><input id="ts-toggle-veg" type="checkbox" checked /> 植生点群</label>
+                <label><input id="ts-toggle-rocks" type="checkbox" checked /> 岩塊・転石</label>
+              </div>
+              <div class="ts-row ts-actions">
+                <button id="ts-field-generate" class="ts-btn ts-btn-primary">L3 再生成</button>
+                <button id="ts-field-cancel" class="ts-btn ts-btn-danger" disabled>中断</button>
+              </div>
+              <div class="ts-progress-wrap">
+                <div id="ts-field-progress-bar" class="ts-progress-bar"></div>
+              </div>
+              <div id="ts-field-status" class="ts-status">待機中</div>
+            </section>
+
+            <section class="ts-section">
+              <div class="ts-section-title">L3 レイヤーオーバーレイ</div>
+              <div class="ts-overlay-grid" id="ts-field-overlay-grid">
+                ${fieldOverlayButtons}
+              </div>
+            </section>
+            <div id="ts-field-extra-panels" style="display:flex;flex-direction:column;gap:12px;"></div>
+          </div>
         </aside>
 
         <main class="ts-viewport">
           <div id="ts-planet-viewport" style="width:100%;height:100%;position:relative;"></div>
           <div id="ts-region-viewport" style="width:100%;height:100%;position:relative;display:none;"></div>
           <div id="ts-basin-viewport" style="width:100%;height:100%;position:relative;display:none;"></div>
+          <div id="ts-field-viewport" style="width:100%;height:100%;position:relative;display:none;">
+            <div id="ts-walk-hud" class="ts-walk-hud">俯瞰モード（左ドラッグ回転・右ドラッグ移動・ホイール拡大）</div>
+          </div>
         </main>
       </div>
     `;
@@ -263,13 +346,18 @@ export class AppShell {
     this.planetSidebarEl = this.root.querySelector('#ts-planet-sidebar') as HTMLElement;
     this.regionSidebarEl = this.root.querySelector('#ts-region-sidebar') as HTMLElement;
     this.basinSidebarEl = this.root.querySelector('#ts-basin-sidebar') as HTMLElement;
+    this.fieldSidebarEl = this.root.querySelector('#ts-field-sidebar') as HTMLElement;
+
     this.planetViewportEl = this.root.querySelector('#ts-planet-viewport') as HTMLElement;
     this.regionViewportEl = this.root.querySelector('#ts-region-viewport') as HTMLElement;
     this.basinViewportEl = this.root.querySelector('#ts-basin-viewport') as HTMLElement;
+    this.fieldViewportEl = this.root.querySelector('#ts-field-viewport') as HTMLElement;
+    this.walkHudEl = this.root.querySelector('#ts-walk-hud') as HTMLElement;
 
     this.navPlanetBtn = this.root.querySelector('#ts-nav-planet') as HTMLButtonElement;
     this.navRegionBtn = this.root.querySelector('#ts-nav-region') as HTMLButtonElement;
     this.navBasinBtn = this.root.querySelector('#ts-nav-basin') as HTMLButtonElement;
+    this.navFieldBtn = this.root.querySelector('#ts-nav-field') as HTMLButtonElement;
 
     this.planetScene.mount(this.planetViewportEl);
     this.inspector = new CellInspector(this.planetViewportEl);
@@ -295,6 +383,20 @@ export class AppShell {
     this.basinInspector = new BasinInspector(this.basinViewportEl);
     this.basinScene.onCellPick((cellIdx, isClick) => {
       this.basinInspector.update(this.currentBasinState, standardFantasyProfile, cellIdx, isClick);
+      if (isClick && cellIdx !== null && this.currentBasinState) {
+        const row = Math.floor(cellIdx / this.currentBasinState.width);
+        const col = cellIdx - row * this.currentBasinState.width;
+        this.selectBasinPoint(col, row);
+      }
+    });
+
+    this.fieldScene.mount(this.fieldViewportEl);
+    this.fieldInspector = new FieldInspector(this.fieldViewportEl);
+    this.fieldScene.onCellPick((cellIdx, isClick) => {
+      this.fieldInspector.update(this.currentFieldState, standardFantasyProfile, cellIdx, isClick);
+    });
+    this.fieldScene.onWalkHudUpdate((text) => {
+      this.walkHudEl.textContent = text;
     });
 
     const extraPanels = this.root.querySelector('#ts-extra-panels') as HTMLElement;
@@ -306,6 +408,9 @@ export class AppShell {
 
     const basinExtraPanels = this.root.querySelector('#ts-basin-extra-panels') as HTMLElement;
     this.basinDiagnosticsPanel = new BasinDiagnosticsPanel(basinExtraPanels);
+
+    const fieldExtraPanels = this.root.querySelector('#ts-field-extra-panels') as HTMLElement;
+    this.fieldDiagnosticsPanel = new FieldDiagnosticsPanel(fieldExtraPanels);
 
     this.statusEl = this.root.querySelector('#ts-status') as HTMLElement;
     this.progressBarEl = this.root.querySelector('#ts-progress-bar') as HTMLElement;
@@ -325,8 +430,15 @@ export class AppShell {
     this.basinProgressBarEl = this.root.querySelector('#ts-basin-progress-bar') as HTMLElement;
     this.basinCancelBtn = this.root.querySelector('#ts-basin-cancel') as HTMLButtonElement;
     this.basinGenerateBtn = this.root.querySelector('#ts-basin-generate') as HTMLButtonElement;
+    this.fieldDrillBtn = this.root.querySelector('#ts-field-drill-btn') as HTMLButtonElement;
+    this.fieldDrillInfoEl = this.root.querySelector('#ts-field-drill-info') as HTMLElement;
 
-    // Breadcrumb 3-tier navigation (cancels any in-flight job cleanly, preserves generated tiers intact)
+    this.fieldStatusEl = this.root.querySelector('#ts-field-status') as HTMLElement;
+    this.fieldProgressBarEl = this.root.querySelector('#ts-field-progress-bar') as HTMLElement;
+    this.fieldCancelBtn = this.root.querySelector('#ts-field-cancel') as HTMLButtonElement;
+    this.fieldGenerateBtn = this.root.querySelector('#ts-field-generate') as HTMLButtonElement;
+
+    // 4-tier breadcrumb navigation
     this.navPlanetBtn.addEventListener('click', () => {
       if (this.viewMode === 'planet') return;
       this.abortInFlightAndResetButtons();
@@ -341,6 +453,11 @@ export class AppShell {
       if (this.viewMode === 'basin' || !this.currentBasinState) return;
       this.abortInFlightAndResetButtons();
       this.setViewMode('basin');
+    });
+    this.navFieldBtn.addEventListener('click', () => {
+      if (this.viewMode === 'field' || !this.currentFieldState) return;
+      this.abortInFlightAndResetButtons();
+      this.setViewMode('field');
     });
 
     // L0 controls
@@ -453,7 +570,6 @@ export class AppShell {
     (this.root.querySelector('#ts-cam-overhead') as HTMLButtonElement).addEventListener('click', () => {
       this.basinScene.setCameraPreset('overhead');
     });
-
     (this.root.querySelector('#ts-cam-valley') as HTMLButtonElement).addEventListener('click', () => {
       this.basinScene.setCameraPreset('valley');
     });
@@ -469,6 +585,60 @@ export class AppShell {
       this.basinStatusEl.textContent = 'キャンセルしました';
       this.basinCancelBtn.disabled = true;
       this.basinGenerateBtn.disabled = false;
+      this.fieldDrillBtn.disabled = !(
+        this.currentBasinState &&
+        this.selectedBasinCol !== null &&
+        this.selectedBasinRow !== null
+      );
+    });
+
+    this.fieldDrillBtn.addEventListener('click', () => {
+      if (this.selectedBasinCol === null || this.selectedBasinRow === null) return;
+      this.setViewMode('field');
+      void this.generateField();
+    });
+
+    // L3 controls
+    const fieldResSelect = this.root.querySelector('#ts-field-res') as HTMLSelectElement;
+    fieldResSelect.addEventListener('change', () => {
+      this.fieldResolution = Number(fieldResSelect.value) === 1024 ? 1024 : 512;
+    });
+
+    const fieldExagInput = this.root.querySelector('#ts-field-exag') as HTMLInputElement;
+    const fieldExagVal = this.root.querySelector('#ts-field-exag-val') as HTMLElement;
+    fieldExagInput.addEventListener('input', () => {
+      const v = Number(fieldExagInput.value);
+      fieldExagVal.textContent = `${v.toFixed(2)}x`;
+      this.fieldScene.setExaggeration(v);
+    });
+
+    (this.root.querySelector('#ts-field-cam-orbit') as HTMLButtonElement).addEventListener('click', () => {
+      this.fieldScene.setCameraMode('orbit');
+    });
+    (this.root.querySelector('#ts-field-cam-walk') as HTMLButtonElement).addEventListener('click', () => {
+      this.fieldScene.setCameraMode('walk');
+    });
+
+    const toggleVeg = this.root.querySelector('#ts-toggle-veg') as HTMLInputElement;
+    toggleVeg.addEventListener('change', () => {
+      this.fieldScene.setVegetationVisible(toggleVeg.checked);
+    });
+    const toggleRocks = this.root.querySelector('#ts-toggle-rocks') as HTMLInputElement;
+    toggleRocks.addEventListener('change', () => {
+      this.fieldScene.setRocksVisible(toggleRocks.checked);
+    });
+
+    this.fieldGenerateBtn.addEventListener('click', () => {
+      void this.generateField();
+    });
+
+    this.fieldCancelBtn.addEventListener('click', () => {
+      this.activeGenId++;
+      this.worker.cancel();
+      this.fieldProgressBarEl.style.width = '0%';
+      this.fieldStatusEl.textContent = 'キャンセルしました';
+      this.fieldCancelBtn.disabled = true;
+      this.fieldGenerateBtn.disabled = false;
     });
 
     // Overlay button grids
@@ -477,9 +647,7 @@ export class AppShell {
       const btn = (e.target as HTMLElement).closest('button[data-overlay]') as HTMLButtonElement | null;
       if (!btn) return;
       this.overlayMode = btn.dataset.overlay as OverlayMode;
-      overlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => {
-        el.classList.toggle('active', el === btn);
-      });
+      overlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => el.classList.toggle('active', el === btn));
       this.refreshOverlay();
     });
 
@@ -488,9 +656,7 @@ export class AppShell {
       const btn = (e.target as HTMLElement).closest('button[data-reg-overlay]') as HTMLButtonElement | null;
       if (!btn) return;
       this.regionOverlayMode = btn.dataset.regOverlay as RegionOverlayMode;
-      regOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => {
-        el.classList.toggle('active', el === btn);
-      });
+      regOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => el.classList.toggle('active', el === btn));
       this.refreshRegionOverlay();
     });
 
@@ -499,10 +665,17 @@ export class AppShell {
       const btn = (e.target as HTMLElement).closest('button[data-basin-overlay]') as HTMLButtonElement | null;
       if (!btn) return;
       this.basinOverlayMode = btn.dataset.basinOverlay as BasinOverlayMode;
-      basinOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => {
-        el.classList.toggle('active', el === btn);
-      });
+      basinOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => el.classList.toggle('active', el === btn));
       this.refreshBasinOverlay();
+    });
+
+    const fieldOverlayGrid = this.root.querySelector('#ts-field-overlay-grid') as HTMLElement;
+    fieldOverlayGrid.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest('button[data-field-overlay]') as HTMLButtonElement | null;
+      if (!btn) return;
+      this.fieldOverlayMode = btn.dataset.fieldOverlay as FieldOverlayMode;
+      fieldOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => el.classList.toggle('active', el === btn));
+      this.refreshFieldOverlay();
     });
   }
 
@@ -521,15 +694,24 @@ export class AppShell {
     );
     this.basinCancelBtn.disabled = true;
     this.basinGenerateBtn.disabled = false;
+    this.fieldDrillBtn.disabled = !(
+      this.currentBasinState &&
+      this.selectedBasinCol !== null &&
+      this.selectedBasinRow !== null
+    );
+    this.fieldCancelBtn.disabled = true;
+    this.fieldGenerateBtn.disabled = false;
   }
 
   private updateBreadcrumbs(): void {
     this.navPlanetBtn.classList.toggle('active', this.viewMode === 'planet');
     this.navRegionBtn.classList.toggle('active', this.viewMode === 'region');
     this.navBasinBtn.classList.toggle('active', this.viewMode === 'basin');
+    this.navFieldBtn.classList.toggle('active', this.viewMode === 'field');
 
     this.navRegionBtn.disabled = !this.currentRegionState && this.viewMode !== 'region';
     this.navBasinBtn.disabled = !this.currentBasinState && this.viewMode !== 'basin';
+    this.navFieldBtn.disabled = !this.currentFieldState && this.viewMode !== 'field';
   }
 
   private setViewMode(mode: ViewMode): void {
@@ -539,23 +721,23 @@ export class AppShell {
     this.planetSidebarEl.style.display = mode === 'planet' ? 'flex' : 'none';
     this.regionSidebarEl.style.display = mode === 'region' ? 'flex' : 'none';
     this.basinSidebarEl.style.display = mode === 'basin' ? 'flex' : 'none';
+    this.fieldSidebarEl.style.display = mode === 'field' ? 'flex' : 'none';
 
     this.planetViewportEl.style.display = mode === 'planet' ? 'block' : 'none';
     this.regionViewportEl.style.display = mode === 'region' ? 'block' : 'none';
     this.basinViewportEl.style.display = mode === 'basin' ? 'block' : 'none';
+    this.fieldViewportEl.style.display = mode === 'field' ? 'block' : 'none';
 
-    // Pause hidden WebGL render loops to eliminate wasted GPU work (Important #6)
     this.planetScene.setActive(mode === 'planet');
     this.regionScene.setActive(mode === 'region');
     this.basinScene.setActive(mode === 'basin');
+    this.fieldScene.setActive(mode === 'field');
 
-    if (mode === 'planet') {
-      badge.textContent = 'Phase 2B · L0 惑星';
-    } else if (mode === 'region') {
-      badge.textContent = 'Phase 2B · L1 地方 (512km)';
-    } else {
-      badge.textContent = 'Phase 2B · L2 盆地 (32km)';
-    }
+    if (mode === 'planet') badge.textContent = 'Phase 2C · L0 惑星';
+    else if (mode === 'region') badge.textContent = 'Phase 2C · L1 地方 (512km)';
+    else if (mode === 'basin') badge.textContent = 'Phase 2C · L2 盆地 (32km)';
+    else badge.textContent = 'Phase 2C · L3 歩行 (1km)';
+
     this.updateBreadcrumbs();
   }
 
@@ -564,9 +746,7 @@ export class AppShell {
     this.selectedPlanetCell = cellIdx;
     const latDeg = ((this.currentGrid.lat[cellIdx] * 180) / Math.PI).toFixed(1);
     const lonDeg = ((this.currentGrid.lon[cellIdx] * 180) / Math.PI).toFixed(1);
-    const elev = Math.round(
-      this.currentState.bedrockMeters[cellIdx] + this.currentState.sedimentMeters[cellIdx],
-    );
+    const elev = Math.round(this.currentState.bedrockMeters[cellIdx] + this.currentState.sedimentMeters[cellIdx]);
     this.drillInfoEl.textContent = `選択中: セル #${cellIdx} (${latDeg}°, ${lonDeg}° · 標高 ${elev}m)`;
     this.drillBtn.disabled = false;
     this.planetScene.setSelectionFootprint(
@@ -580,8 +760,6 @@ export class AppShell {
   private selectRegionPoint(rawCol: number, rawRow: number): void {
     const region = this.currentRegionState;
     if (!region) return;
-
-    // Clamp interactive selection center so the entire 32 km L2 box fits cleanly inside L1
     const halfSpanCells = Math.ceil((BASIN_SPAN_KM * 0.5) / Math.max(0.05, region.cellSizeKm));
     const col = Math.max(halfSpanCells, Math.min(region.width - 1 - halfSpanCells, rawCol));
     const row = Math.max(halfSpanCells, Math.min(region.height - 1 - halfSpanCells, rawRow));
@@ -596,15 +774,30 @@ export class AppShell {
     this.regionScene.setSelectionFootprint(col, row, BASIN_SPAN_KM);
   }
 
+  private selectBasinPoint(rawCol: number, rawRow: number): void {
+    const basin = this.currentBasinState;
+    if (!basin) return;
+    const halfSpanCells = Math.ceil((FIELD_SPAN_KM * 0.5) / Math.max(0.005, basin.cellSizeKm));
+    const col = Math.max(halfSpanCells, Math.min(basin.width - 1 - halfSpanCells, rawCol));
+    const row = Math.max(halfSpanCells, Math.min(basin.height - 1 - halfSpanCells, rawRow));
+    this.selectedBasinCol = col;
+    this.selectedBasinRow = row;
+
+    const idx = row * basin.width + col;
+    const elev = (basin.bedrockMeters[idx] + basin.sedimentMeters[idx]).toFixed(1);
+    const wd = basin.waterDepthMeters[idx];
+    this.fieldDrillInfoEl.textContent = `選択中: (${col}, ${row}) · 標高 ${elev}m${wd > 0.1 ? ` · 水深 ${wd.toFixed(1)}m` : ''}`;
+    this.fieldDrillBtn.disabled = false;
+    this.basinScene.setSelectionFootprint(col, row, FIELD_SPAN_KM);
+  }
+
   private pickDefaultScenicCell(grid: GeodesicGrid, state: PlanetGridState): number {
     let best = 0;
     let bestScore = -1e9;
     for (let i = 0; i < grid.cellCount; i++) {
       const e = state.bedrockMeters[i] + state.sedimentMeters[i];
       if (e > 80 && e < 1400) {
-        const flowBonus = Math.log10(1 + state.flowAccum[i]) * 220;
-        const elevScore = 400 - Math.abs(e - 550);
-        const score = flowBonus + elevScore;
+        const score = Math.log10(1 + state.flowAccum[i]) * 220 + (400 - Math.abs(e - 550));
         if (score > bestScore) {
           bestScore = score;
           best = i;
@@ -629,19 +822,46 @@ export class AppShell {
         const idx = r * W + c;
         const e = region.bedrockMeters[idx] + region.sedimentMeters[idx];
         if (e > 60 && e < 2400 && region.isLake[idx] === 0) {
-          // Measure local 24km relief amplitude around candidate so we showcase dramatic valleys & ridges
           const eN = region.bedrockMeters[Math.max(0, r - reliefSpan) * W + c];
           const eS = region.bedrockMeters[Math.min(H - 1, r + reliefSpan) * W + c];
           const eW = region.bedrockMeters[r * W + Math.max(0, c - reliefSpan)];
           const eE = region.bedrockMeters[r * W + Math.min(W - 1, c + reliefSpan)];
           const localRelief = Math.max(e, eN, eS, eW, eE) - Math.min(e, eN, eS, eW, eE);
-          const reliefScore = Math.min(620, localRelief * 0.72);
-          const slopeScore = Math.min(360, ((region.slopeRad[idx] * 180) / Math.PI) * 55);
-          // Capped river flow bonus so scenic mountain/valley rivers beat flat desert megaflows
-          const flowScore = Math.min(340, Math.log10(1 + region.flowAccum[idx]) * 85);
-          // Favor vegetated/varied climate over barren flat desert when available
-          const climateScore = Math.min(240, region.precipMmYr[idx] * 0.28);
-          const score = reliefScore + slopeScore + flowScore + climateScore;
+          const score =
+            Math.min(620, localRelief * 0.72) +
+            Math.min(360, ((region.slopeRad[idx] * 180) / Math.PI) * 55) +
+            Math.min(340, Math.log10(1 + region.flowAccum[idx]) * 85) +
+            Math.min(240, region.precipMmYr[idx] * 0.28);
+          if (score > bestScore) {
+            bestScore = score;
+            bestC = c;
+            bestR = r;
+          }
+        }
+      }
+    }
+    return [bestC, bestR];
+  }
+
+  private pickDefaultScenicBasinPoint(basin: BasinGridState): [number, number] {
+    const W = basin.width;
+    const H = basin.height;
+    const margin = Math.max(10, Math.ceil((FIELD_SPAN_KM * 0.5) / Math.max(0.005, basin.cellSizeKm)) + 4);
+    let bestC = W >> 1;
+    let bestR = H >> 1;
+    let bestScore = -1e9;
+
+    const stride = Math.max(2, Math.floor(W / 96));
+    for (let r = margin; r < H - margin; r += stride) {
+      for (let c = margin; c < W - margin; c += stride) {
+        const idx = r * W + c;
+        const e = basin.bedrockMeters[idx] + basin.sedimentMeters[idx];
+        if (e > 5 && basin.isLake[idx] === 0) {
+          // Prefer a scenic valley riverbank / stream bend with slope contrast & vegetation
+          const hasStream = basin.waterDepthMeters[idx] > 0.2 ? 320 : basin.flowAccum[idx] >= 180 ? 220 : 0;
+          const slopeScore = Math.min(280, ((basin.slopeRad[idx] * 180) / Math.PI) * 28);
+          const vegScore = Math.min(180, basin.precipMmYr[idx] * 0.14);
+          const score = hasStream + slopeScore + vegScore;
           if (score > bestScore) {
             bestScore = score;
             bestC = c;
@@ -655,22 +875,15 @@ export class AppShell {
 
   private refreshOverlay(): void {
     if (!this.currentGrid || !this.currentState) return;
-    const colors = computeOverlayColors(
-      this.currentGrid,
-      this.currentState,
-      standardFantasyProfile,
-      this.overlayMode,
-    );
+    const colors = computeOverlayColors(this.currentGrid, this.currentState, standardFantasyProfile, this.overlayMode);
     this.planetScene.updateVertexColors(colors);
     this.planetScene.setOceanVisible(this.overlayMode === 'normal' || this.overlayMode === 'elevation');
 
     const extras: THREE.Object3D[] = [];
     const exag = this.planetScene.getExaggeration();
-    if (this.overlayMode === 'plates') {
-      extras.push(buildPlateMotionArrows(this.currentGrid, this.currentState, exag));
-    } else if (this.overlayMode === 'precipitation') {
-      extras.push(buildWindArrows(this.currentGrid, this.currentState, exag));
-    } else if (this.overlayMode === 'normal' || this.overlayMode === 'hydrology') {
+    if (this.overlayMode === 'plates') extras.push(buildPlateMotionArrows(this.currentGrid, this.currentState, exag));
+    else if (this.overlayMode === 'precipitation') extras.push(buildWindArrows(this.currentGrid, this.currentState, exag));
+    else if (this.overlayMode === 'normal' || this.overlayMode === 'hydrology') {
       extras.push(buildRiverLinesGroup(this.currentGrid, this.currentState, exag));
     }
     this.planetScene.setExtraObjects(extras);
@@ -678,24 +891,14 @@ export class AppShell {
 
   private refreshRegionOverlay(): void {
     if (!this.currentRegionState) return;
-    const colors = computeRegionOverlayColors(
-      this.currentRegionState,
-      standardFantasyProfile,
-      this.regionOverlayMode,
-    );
+    const colors = computeRegionOverlayColors(this.currentRegionState, standardFantasyProfile, this.regionOverlayMode);
     this.regionScene.updateVertexColors(colors);
-    this.regionScene.setOceanVisible(
-      this.regionOverlayMode === 'normal' || this.regionOverlayMode === 'elevation',
-    );
+    this.regionScene.setOceanVisible(this.regionOverlayMode === 'normal' || this.regionOverlayMode === 'elevation');
   }
 
   private refreshBasinOverlay(): void {
     if (!this.currentBasinState) return;
-    const colors = computeBasinOverlayColors(
-      this.currentBasinState,
-      standardFantasyProfile,
-      this.basinOverlayMode,
-    );
+    const colors = computeBasinOverlayColors(this.currentBasinState, standardFantasyProfile, this.basinOverlayMode);
     this.basinScene.updateVertexColors(colors);
     this.basinScene.setWaterVisible(
       this.basinOverlayMode === 'normal' ||
@@ -704,10 +907,25 @@ export class AppShell {
     );
   }
 
+  private refreshFieldOverlay(): void {
+    if (!this.currentFieldState) return;
+    const colors = computeFieldOverlayColors(this.currentFieldState, standardFantasyProfile, this.fieldOverlayMode);
+    this.fieldScene.setPbrMode(this.fieldOverlayMode === 'normal');
+    this.fieldScene.updateVertexColors(colors);
+    this.fieldScene.setWaterVisible(
+      this.fieldOverlayMode === 'normal' ||
+        this.fieldOverlayMode === 'elevation' ||
+        this.fieldOverlayMode === 'velocity',
+    );
+  }
+
   private bindWorkerProgress(): void {
     this.worker.onProgress((p) => {
       const pct = Math.round(p.progress01 * 100);
-      if (this.viewMode === 'basin') {
+      if (this.viewMode === 'field') {
+        this.fieldProgressBarEl.style.width = `${pct}%`;
+        this.fieldStatusEl.textContent = `L3 計算中: ${p.stageId} (${pct}%)`;
+      } else if (this.viewMode === 'basin') {
         this.basinProgressBarEl.style.width = `${pct}%`;
         this.basinStatusEl.textContent = `L2 計算中: ${p.stageId} (${pct}%)`;
       } else if (this.viewMode === 'region') {
@@ -718,6 +936,23 @@ export class AppShell {
         this.statusEl.textContent = `計算中: ${p.stageId} (${pct}%)`;
       }
     });
+  }
+
+  private invalidateFieldTier(): void {
+    this.currentFieldState = null;
+    this.fieldScene.clear();
+    this.fieldInspector.clear();
+    this.fieldDiagnosticsPanel.update(null);
+  }
+
+  private invalidateBasinAndFieldTiers(): void {
+    this.currentBasinState = null;
+    this.selectedBasinCol = null;
+    this.selectedBasinRow = null;
+    this.basinScene.clear();
+    this.basinInspector.clear();
+    this.basinDiagnosticsPanel.update(null);
+    this.invalidateFieldTier();
   }
 
   async generate(): Promise<void> {
@@ -741,45 +976,31 @@ export class AppShell {
       });
       if (genId !== this.activeGenId) return;
 
-      this.currentGrid = getGeodesicGrid(
-        level,
-        standardFantasyProfile.planetPhysics.radiusKm,
-      );
+      this.currentGrid = getGeodesicGrid(level, standardFantasyProfile.planetPhysics.radiusKm);
       this.currentPlanetLevel = level;
       this.currentState = res.state;
-      // Clear downstream L1/L2 cached tiers & 3D meshes/panels when a brand-new L0 planet is generated (Important #5)
       this.currentRegionState = null;
-      this.currentBasinState = null;
       this.selectedRegionCol = null;
       this.selectedRegionRow = null;
       this.regionScene.clear();
       this.regionInspector.clear();
       this.regionDiagnosticsPanel.update(null);
-      this.basinScene.clear();
-      this.basinInspector.clear();
-      this.basinDiagnosticsPanel.update(null);
+      this.invalidateBasinAndFieldTiers();
       this.updateBreadcrumbs();
 
       this.inspector.setPinned(null);
       this.diagnosticsPanel.update(res.state.diagnostics);
-      const colors = computeOverlayColors(
-        this.currentGrid,
-        this.currentState,
-        standardFantasyProfile,
-        this.overlayMode,
-      );
+      const colors = computeOverlayColors(this.currentGrid, this.currentState, standardFantasyProfile, this.overlayMode);
       this.planetScene.updatePlanet(this.currentGrid, this.currentState, colors);
       this.refreshOverlay();
 
-      const scenic = this.pickDefaultScenicCell(this.currentGrid, this.currentState);
-      this.selectPlanetCell(scenic);
+      this.selectPlanetCell(this.pickDefaultScenicCell(this.currentGrid, this.currentState));
 
       this.progressBarEl.style.width = '100%';
       this.statusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${this.currentGrid.cellCount.toLocaleString()}セル)`;
     } catch (err) {
       if (genId !== this.activeGenId) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = msg;
+      this.statusEl.textContent = err instanceof Error ? err.message : String(err);
     } finally {
       if (genId === this.activeGenId) {
         this.cancelBtn.disabled = true;
@@ -824,19 +1045,12 @@ export class AppShell {
       if (genId !== this.activeGenId) return;
 
       this.currentRegionState = res.state;
-      this.currentBasinState = null;
-      this.basinScene.clear();
-      this.basinInspector.clear();
-      this.basinDiagnosticsPanel.update(null);
+      this.invalidateBasinAndFieldTiers();
       this.updateBreadcrumbs();
 
       this.regionInspector.setPinned(null);
       this.regionDiagnosticsPanel.update(res.state.diagnostics);
-      const colors = computeRegionOverlayColors(
-        this.currentRegionState,
-        standardFantasyProfile,
-        this.regionOverlayMode,
-      );
+      const colors = computeRegionOverlayColors(this.currentRegionState, standardFantasyProfile, this.regionOverlayMode);
       this.regionScene.updateRegion(this.currentRegionState, colors);
       this.refreshRegionOverlay();
 
@@ -847,8 +1061,7 @@ export class AppShell {
       this.regionStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${res.state.cellSizeKm.toFixed(1)} km/頂点)`;
     } catch (err) {
       if (genId !== this.activeGenId) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.regionStatusEl.textContent = msg;
+      this.regionStatusEl.textContent = err instanceof Error ? err.message : String(err);
     } finally {
       if (genId === this.activeGenId) {
         this.regionCancelBtn.disabled = true;
@@ -863,13 +1076,7 @@ export class AppShell {
   }
 
   async generateBasin(): Promise<void> {
-    if (
-      !this.currentRegionState ||
-      this.selectedRegionCol === null ||
-      this.selectedRegionRow === null
-    ) {
-      return;
-    }
+    if (!this.currentRegionState || this.selectedRegionCol === null || this.selectedRegionRow === null) return;
     const genId = ++this.activeGenId;
     const resChoice = this.basinResolution;
     const centerCol = this.selectedRegionCol;
@@ -877,6 +1084,7 @@ export class AppShell {
 
     this.basinCancelBtn.disabled = false;
     this.basinGenerateBtn.disabled = true;
+    this.fieldDrillBtn.disabled = true;
     this.basinProgressBarEl.style.width = '6%';
     this.basinStatusEl.textContent = 'L2 盆地・渓谷地形を生成中...';
 
@@ -901,29 +1109,89 @@ export class AppShell {
       if (genId !== this.activeGenId) return;
 
       this.currentBasinState = res.state;
+      this.invalidateFieldTier();
       this.updateBreadcrumbs();
 
       this.basinInspector.setPinned(null);
       this.basinDiagnosticsPanel.update(res.state.diagnostics);
-      const colors = computeBasinOverlayColors(
-        this.currentBasinState,
-        standardFantasyProfile,
-        this.basinOverlayMode,
-      );
+      const colors = computeBasinOverlayColors(this.currentBasinState, standardFantasyProfile, this.basinOverlayMode);
       this.basinScene.updateBasin(this.currentBasinState, colors);
       this.refreshBasinOverlay();
+
+      const [scenicC, scenicR] = this.pickDefaultScenicBasinPoint(this.currentBasinState);
+      this.selectBasinPoint(scenicC, scenicR);
 
       const cellM = (res.state.cellSizeKm * 1000).toFixed(1);
       this.basinProgressBarEl.style.width = '100%';
       this.basinStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${cellM} m/頂点)`;
     } catch (err) {
       if (genId !== this.activeGenId) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.basinStatusEl.textContent = msg;
+      this.basinStatusEl.textContent = err instanceof Error ? err.message : String(err);
     } finally {
       if (genId === this.activeGenId) {
         this.basinCancelBtn.disabled = true;
         this.basinGenerateBtn.disabled = false;
+        this.fieldDrillBtn.disabled = !(
+          this.currentBasinState &&
+          this.selectedBasinCol !== null &&
+          this.selectedBasinRow !== null
+        );
+      }
+    }
+  }
+
+  async generateField(): Promise<void> {
+    if (!this.currentBasinState || this.selectedBasinCol === null || this.selectedBasinRow === null) return;
+    const genId = ++this.activeGenId;
+    const resChoice = this.fieldResolution;
+    const centerCol = this.selectedBasinCol;
+    const centerRow = this.selectedBasinRow;
+
+    this.fieldCancelBtn.disabled = false;
+    this.fieldGenerateBtn.disabled = true;
+    this.fieldProgressBarEl.style.width = '6%';
+    this.fieldStatusEl.textContent = 'L3 フィールド・歩行地形を生成中...';
+
+    const req: FieldRequest = {
+      centerCol,
+      centerRow,
+      spanKm: FIELD_SPAN_KM,
+      resolution: resChoice,
+      haloCells: 64,
+      seed: this.seed,
+    };
+
+    try {
+      const overrides = this.parameterPanel.getOverrides();
+      const res = await this.worker.runField({
+        basin: this.currentBasinState,
+        worldviewId: overrides.worldviewId,
+        physicsOverrides: overrides.physicsOverrides,
+        erosionOverrides: overrides.erosionOverrides,
+        fieldRequest: req,
+      });
+      if (genId !== this.activeGenId) return;
+
+      this.currentFieldState = res.state;
+      this.updateBreadcrumbs();
+
+      this.fieldInspector.setPinned(null);
+      this.fieldDiagnosticsPanel.update(res.state.diagnostics);
+      const colors = computeFieldOverlayColors(this.currentFieldState, standardFantasyProfile, this.fieldOverlayMode);
+      this.fieldScene.setPbrMode(this.fieldOverlayMode === 'normal');
+      this.fieldScene.updateField(this.currentFieldState, colors);
+      this.refreshFieldOverlay();
+
+      const cellM = (res.state.cellSizeKm * 1000).toFixed(2);
+      this.fieldProgressBarEl.style.width = '100%';
+      this.fieldStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${cellM} m/頂点)`;
+    } catch (err) {
+      if (genId !== this.activeGenId) return;
+      this.fieldStatusEl.textContent = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (genId === this.activeGenId) {
+        this.fieldCancelBtn.disabled = true;
+        this.fieldGenerateBtn.disabled = false;
       }
     }
   }
