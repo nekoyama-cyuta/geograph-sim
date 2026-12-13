@@ -1,3 +1,4 @@
+import { getLocalTangentBasis } from '../math/geodesicGrid';
 import { createSphericalNoise } from '../math/sphericalNoise';
 import { regionPointToSphereNormal } from '../region/regionProjection';
 import type { RegionGridState } from '../region/types';
@@ -7,48 +8,18 @@ function clampIdx(v: number, maxExclusive: number): number {
   return v < 0 ? 0 : v >= maxExclusive ? maxExclusive - 1 : v;
 }
 
-function catmullRom1D(p0: number, p1: number, p2: number, p3: number, t: number): number {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return (
-    0.5 *
-    (2 * p1 +
-      (-p0 + p2) * t +
-      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
-  );
-}
-
-function sampleCatmullRom(
+function sampleCatmullRomPrecomputed(
   field: Float32Array,
-  w: number,
-  h: number,
-  u: number,
-  v: number,
+  x0: number, x1: number, x2: number, x3: number,
+  y0: number, y1: number, y2: number, y3: number,
+  wx0: number, wx1: number, wx2: number, wx3: number,
+  wy0: number, wy1: number, wy2: number, wy3: number,
 ): number {
-  const cu = u < 0 ? 0 : u > w - 1 ? w - 1 : u;
-  const cv = v < 0 ? 0 : v > h - 1 ? h - 1 : v;
-  const ix = Math.floor(cu);
-  const iy = Math.floor(cv);
-  const fx = cu - ix;
-  const fy = cv - iy;
-
-  const x0 = clampIdx(ix - 1, w);
-  const x1 = clampIdx(ix, w);
-  const x2 = clampIdx(ix + 1, w);
-  const x3 = clampIdx(ix + 2, w);
-
-  const y0 = clampIdx(iy - 1, h) * w;
-  const y1 = clampIdx(iy, h) * w;
-  const y2 = clampIdx(iy + 1, h) * w;
-  const y3 = clampIdx(iy + 2, h) * w;
-
-  const r0 = catmullRom1D(field[y0 + x0], field[y0 + x1], field[y0 + x2], field[y0 + x3], fx);
-  const r1 = catmullRom1D(field[y1 + x0], field[y1 + x1], field[y1 + x2], field[y1 + x3], fx);
-  const r2 = catmullRom1D(field[y2 + x0], field[y2 + x1], field[y2 + x2], field[y2 + x3], fx);
-  const r3 = catmullRom1D(field[y3 + x0], field[y3 + x1], field[y3 + x2], field[y3 + x3], fx);
-
-  return catmullRom1D(r0, r1, r2, r3, fy);
+  const r0 = field[y0 + x0] * wx0 + field[y0 + x1] * wx1 + field[y0 + x2] * wx2 + field[y0 + x3] * wx3;
+  const r1 = field[y1 + x0] * wx0 + field[y1 + x1] * wx1 + field[y1 + x2] * wx2 + field[y1 + x3] * wx3;
+  const r2 = field[y2 + x0] * wx0 + field[y2 + x1] * wx1 + field[y2 + x2] * wx2 + field[y2 + x3] * wx3;
+  const r3 = field[y3 + x0] * wx0 + field[y3 + x1] * wx1 + field[y3 + x2] * wx2 + field[y3 + x3] * wx3;
+  return r0 * wy0 + r1 * wy1 + r2 * wy2 + r3 * wy3;
 }
 
 function smoothField2D(field: Float32Array, size: number, radius: number): void {
@@ -143,40 +114,97 @@ export function projectRegionToBasinWorkGrid(
 
   const halfPadded = (paddedSize - 1) * 0.5;
   const ratioCells = cellSizeKm / l1CellKm;
+  const safeRadius = Math.max(100, radiusKm);
+
+  // Precompute L1 region center tangent basis once (zero per-cell trig/array allocations)
+  const cosRLat = Math.cos(region.centerLat);
+  const rcx = cosRLat * Math.cos(region.centerLon);
+  const rcy = Math.sin(region.centerLat);
+  const rcz = cosRLat * Math.sin(region.centerLon);
+  const { east: rEast, north: rNorth } = getLocalTangentBasis(rcx, rcy, rcz);
+  const ex = rEast[0], ey = rEast[1], ez = rEast[2];
+  const nox = rNorth[0], noy = rNorth[1], noz = rNorth[2];
+
+  const rwMax = rw - 1;
+  const rhMax = rh - 1;
 
   for (let row = 0; row < paddedSize; row++) {
     const offYCells = row - halfPadded;
     const vL1 = req.centerRow + offYCells * ratioCells;
     const dyRegionKm = basinCenterDyKm - offYCells * cellSizeKm;
 
+    // Precompute row y-indices & Catmull-Rom y-weights once per row
+    const cv = vL1 < 0 ? 0 : vL1 > rhMax ? rhMax : vL1;
+    const iy = Math.floor(cv);
+    const fy = cv - iy;
+    const fy2 = fy * fy;
+    const fy3 = fy2 * fy;
+    const wy0 = 0.5 * (-fy + 2 * fy2 - fy3);
+    const wy1 = 0.5 * (2 - 5 * fy2 + 3 * fy3);
+    const wy2 = 0.5 * (fy + 4 * fy2 - 3 * fy3);
+    const wy3 = 0.5 * (-fy2 + fy3);
+    const y0 = clampIdx(iy - 1, rh) * rw;
+    const y1 = clampIdx(iy, rh) * rw;
+    const y2 = clampIdx(iy + 1, rh) * rw;
+    const y3 = clampIdx(iy + 2, rh) * rw;
+
+    const rowOff = row * paddedSize;
     for (let col = 0; col < paddedSize; col++) {
       const offXCells = col - halfPadded;
       const uL1 = req.centerCol + offXCells * ratioCells;
       const dxRegionKm = basinCenterDxKm + offXCells * cellSizeKm;
-      const idx = row * paddedSize + col;
+      const idx = rowOff + col;
 
-      const [px, py, pz] = regionPointToSphereNormal(
-        region.centerLat,
-        region.centerLon,
-        dxRegionKm,
-        dyRegionKm,
-        radiusKm,
-      );
+      // Exact geodesic sphere normal using precomputed tangent basis
+      const distKm = Math.sqrt(dxRegionKm * dxRegionKm + dyRegionKm * dyRegionKm);
+      let px = rcx, py = rcy, pz = rcz;
+      if (distKm >= 1e-6) {
+        const ang = distKm / safeRadius;
+        const sinA = Math.sin(ang);
+        const cosA = Math.cos(ang);
+        const invDist = 1 / distKm;
+        const ux = dxRegionKm * invDist;
+        const uy = dyRegionKm * invDist;
+        const tx = ex * ux + nox * uy;
+        const ty = ey * ux + noy * uy;
+        const tz = ez * ux + noz * uy;
+        px = rcx * cosA + tx * sinA;
+        py = rcy * cosA + ty * sinA;
+        pz = rcz * cosA + tz * sinA;
+        const len = Math.sqrt(px * px + py * py + pz * pz) || 1;
+        px /= len; py /= len; pz /= len;
+      }
       nxArr[idx] = px;
       nyArr[idx] = py;
       nzArr[idx] = pz;
 
-      // Catmull-Rom bicubic interpolation for smooth C1 elevation & physical fields (clamped at L1 edges)
-      const bed = sampleCatmullRom(region.bedrockMeters, rw, rh, uL1, vL1);
-      const sed = Math.max(0, sampleCatmullRom(region.sedimentMeters, rw, rh, uL1, vL1));
+      // Shared Catmull-Rom x-indices & weights for all primary L1 channels at (uL1, vL1)
+      const cu = uL1 < 0 ? 0 : uL1 > rwMax ? rwMax : uL1;
+      const ix = Math.floor(cu);
+      const fx = cu - ix;
+      const fx2 = fx * fx;
+      const fx3 = fx2 * fx;
+      const wx0 = 0.5 * (-fx + 2 * fx2 - fx3);
+      const wx1 = 0.5 * (2 - 5 * fx2 + 3 * fx3);
+      const wx2 = 0.5 * (fx + 4 * fx2 - 3 * fx3);
+      const wx3 = 0.5 * (-fx2 + fx3);
+      const x0 = clampIdx(ix - 1, rw);
+      const x1 = clampIdx(ix, rw);
+      const x2 = clampIdx(ix + 1, rw);
+      const x3 = clampIdx(ix + 2, rw);
+
+      const bed = sampleCatmullRomPrecomputed(region.bedrockMeters, x0, x1, x2, x3, y0, y1, y2, y3, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3);
+      const sedRaw = sampleCatmullRomPrecomputed(region.sedimentMeters, x0, x1, x2, x3, y0, y1, y2, y3, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3);
+      const sed = sedRaw > 0 ? sedRaw : 0;
       bedrockMeters[idx] = bed;
       sedimentMeters[idx] = sed;
       baselineL1Elev[idx] = bed + sed;
 
-      volcanism[idx] = Math.max(0, Math.min(1, sampleCatmullRom(region.volcanism, rw, rh, uL1, vL1)));
-      upliftRate[idx] = sampleCatmullRom(region.upliftRate, rw, rh, uL1, vL1);
-      windEast[idx] = sampleCatmullRom(region.windEast, rw, rh, uL1, vL1);
-      windNorth[idx] = sampleCatmullRom(region.windNorth, rw, rh, uL1, vL1);
+      const volRaw = sampleCatmullRomPrecomputed(region.volcanism, x0, x1, x2, x3, y0, y1, y2, y3, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3);
+      volcanism[idx] = volRaw < 0 ? 0 : volRaw > 1 ? 1 : volRaw;
+      upliftRate[idx] = sampleCatmullRomPrecomputed(region.upliftRate, x0, x1, x2, x3, y0, y1, y2, y3, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3);
+      windEast[idx] = sampleCatmullRomPrecomputed(region.windEast, x0, x1, x2, x3, y0, y1, y2, y3, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3);
+      windNorth[idx] = sampleCatmullRomPrecomputed(region.windNorth, x0, x1, x2, x3, y0, y1, y2, y3, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3);
 
       // Gently warped sampling for climate & rockType so L1 pixel edges never show as straight lines
       const wX =
@@ -191,13 +219,36 @@ export function projectRegionToBasinWorkGrid(
       const nearC = clampIdx(Math.round(wu), rw);
       const nearR = clampIdx(Math.round(wv), rh);
       rockType[idx] = region.rockType[nearR * rw + nearC];
-      hardness[idx] = Math.max(0.1, Math.min(1.0, sampleCatmullRom(region.hardness, rw, rh, wu, wv)));
 
-      const tc = sampleCatmullRom(region.tempC, rw, rh, wu, wv);
+      // Shared warped Catmull-Rom indices & weights for hardness, tempC, precipMmYr
+      const cwu = wu < 0 ? 0 : wu > rwMax ? rwMax : wu;
+      const cwv = wv < 0 ? 0 : wv > rhMax ? rhMax : wv;
+      const wix = Math.floor(cwu);
+      const wiy = Math.floor(cwv);
+      const wfx = cwu - wix;
+      const wfy = cwv - wiy;
+      const wfx2 = wfx * wfx, wfx3 = wfx2 * wfx;
+      const wfy2 = wfy * wfy, wfy3 = wfy2 * wfy;
+      const wwx0 = 0.5 * (-wfx + 2 * wfx2 - wfx3);
+      const wwx1 = 0.5 * (2 - 5 * wfx2 + 3 * wfx3);
+      const wwx2 = 0.5 * (wfx + 4 * wfx2 - 3 * wfx3);
+      const wwx3 = 0.5 * (-wfx2 + wfx3);
+      const wwy0 = 0.5 * (-wfy + 2 * wfy2 - wfy3);
+      const wwy1 = 0.5 * (2 - 5 * wfy2 + 3 * wfy3);
+      const wwy2 = 0.5 * (wfy + 4 * wfy2 - 3 * wfy3);
+      const wwy3 = 0.5 * (-wfy2 + wfy3);
+      const bx0 = clampIdx(wix - 1, rw), bx1 = clampIdx(wix, rw), bx2 = clampIdx(wix + 1, rw), bx3 = clampIdx(wix + 2, rw);
+      const by0 = clampIdx(wiy - 1, rh) * rw, by1 = clampIdx(wiy, rh) * rw, by2 = clampIdx(wiy + 1, rh) * rw, by3 = clampIdx(wiy + 2, rh) * rw;
+
+      const hRaw = sampleCatmullRomPrecomputed(region.hardness, bx0, bx1, bx2, bx3, by0, by1, by2, by3, wwx0, wwx1, wwx2, wwx3, wwy0, wwy1, wwy2, wwy3);
+      hardness[idx] = hRaw < 0.1 ? 0.1 : hRaw > 1.0 ? 1.0 : hRaw;
+
+      const tc = sampleCatmullRomPrecomputed(region.tempC, bx0, bx1, bx2, bx3, by0, by1, by2, by3, wwx0, wwx1, wwx2, wwx3, wwy0, wwy1, wwy2, wwy3);
       tempC[idx] = tc;
       baselineL1TempC[idx] = tc;
 
-      const pr = Math.max(0, sampleCatmullRom(region.precipMmYr, rw, rh, wu, wv));
+      const prRaw = sampleCatmullRomPrecomputed(region.precipMmYr, bx0, bx1, bx2, bx3, by0, by1, by2, by3, wwx0, wwx1, wwx2, wwx3, wwy0, wwy1, wwy2, wwy3);
+      const pr = prRaw > 0 ? prRaw : 0;
       precipMmYr[idx] = pr;
       baselineL1Precip[idx] = pr;
     }
