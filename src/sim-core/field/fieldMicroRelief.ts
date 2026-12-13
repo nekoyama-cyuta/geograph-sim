@@ -123,8 +123,8 @@ export function applyFieldMicroStrataAndRelief(
     const subseaDelta = detail * 1.4 + ridged * 1.1;
     let delta = subseaDelta * (1 - landWeight) + landDelta * landWeight;
 
-    // Suppress obstructions inside inherited L2 river channels & gently incise thalweg
-    if ((corridor > 0.02 || inhWater > 0.1) && baseElev > 0) {
+    // Suppress obstructions inside inherited L2 river channels (skip lakes, C2) & protect >0.12m sea-level floor (I3)
+    if (work.inheritedIsLake[i] === 0 && (corridor > 0.02 || inhWater > 0.1) && baseElev > 0) {
       const mask = Math.max(corridor, clamp01(inhWater / 2.0));
       if (delta > 0) {
         delta *= 1 - 0.85 * mask;
@@ -133,6 +133,9 @@ export function applyFieldMicroStrataAndRelief(
       }
       const coastTaper = Math.min(1, baseElev / 15);
       delta -= mask * 1.8 * coastTaper;
+      if (baseElev > 0.12 && baseElev + delta < 0.12) {
+        delta = 0.12 - baseElev;
+      }
     }
 
     bedrockMeters[i] += delta;

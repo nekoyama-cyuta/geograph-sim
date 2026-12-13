@@ -148,4 +148,41 @@ describe('L3 Micro-Strata Relief, Erosion, Manning Rapids & Wetness Mask', () =>
     expect(bankMaxWet).toBeGreaterThan(0.3);
     expect(hillMaxWet).toBeLessThan(0.05);
   });
+
+  it('inherits L2 inland lakes without draining/carving them into rivers and avoids water-surface step curtains (C2 & I4)', () => {
+    const basin = createEmptyBasinState(
+      { centerCol: 32, centerRow: 32, spanKm: 32, resolution: 64, haloCells: 8, seed: 'f-lake' },
+      0.4,
+      0.3,
+    );
+    const W = basin.width;
+    for (let r = 0; r < W; r++) {
+      for (let c = 0; c < W; c++) {
+        const idx = r * W + c;
+        // Large L2 lake occupying the whole central 1 km field (spill rim outside L3 box)
+        basin.bedrockMeters[idx] = 210;
+        basin.sedimentMeters[idx] = 1;
+        basin.isLake[idx] = 1;
+        basin.waterSurfaceMeters[idx] = 225;
+        basin.waterDepthMeters[idx] = 14;
+        basin.precipMmYr[idx] = 900;
+      }
+    }
+
+    const work = projectBasinToFieldWorkGrid(
+      basin,
+      { centerCol: 32, centerRow: 32, spanKm: 1.0, resolution: 48, haloCells: 6, seed: 'f-lake' },
+      6371,
+    );
+    applyFieldMicroStrataAndRelief(work, standardFantasyProfile, 'f-lake');
+    applyFieldMicroErosion(work, standardFantasyProfile, 'f-lake', 2000);
+    computeFieldHydrologyAndRapids(work, standardFantasyProfile);
+
+    // Center of the inherited L2 lake must remain a calm still lake (isLake=1, velocity=0, depth > 5m)
+    const mid = (work.paddedSize >> 1) * work.paddedSize + (work.paddedSize >> 1);
+    expect(work.isLake[mid]).toBe(1);
+    expect(work.waterDepthMeters[mid]).toBeGreaterThan(5);
+    expect(work.flowVelocityMs[mid]).toBe(0);
+    expect(work.rapidFoam[mid]).toBe(0);
+  });
 });

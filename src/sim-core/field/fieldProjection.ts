@@ -70,6 +70,7 @@ export function projectBasinToFieldWorkGrid(
   const riverCorridorMask = new Float32Array(cellCount);
   const inheritedWaterDepth = new Float32Array(cellCount);
   const inheritedWaterSurf = new Float32Array(cellCount);
+  const inheritedIsLake = new Uint8Array(cellCount);
 
   const warpNoise = createSphericalNoise(`${req.seed}:l3-rock-warp`);
   const sf = Math.max(0.25, radiusKm / 6371);
@@ -195,7 +196,10 @@ export function projectBasinToFieldWorkGrid(
         basin.waterSurfaceMeters[iyNext + ixNext] * fx * fy;
       inheritedWaterDepth[idx] = wd > 0 ? wd : 0;
       inheritedWaterSurf[idx] = ws;
-      if (wd > 0.15) {
+      // Inherit L2 inland lakes strictly (C2 fix) and avoid stamping river corridors onto lakes
+      const lakeNear = basin.isLake[clampIdx(Math.round(vL2), bh) * bw + clampIdx(Math.round(uL2), bw)];
+      inheritedIsLake[idx] = lakeNear;
+      if (wd > 0.15 && lakeNear === 0) {
         riverCorridorMask[idx] = Math.min(1, wd / 2.5);
       }
 
@@ -399,6 +403,7 @@ export function projectBasinToFieldWorkGrid(
     riverCorridorMask,
     inheritedWaterDepth,
     inheritedWaterSurf,
+    inheritedIsLake,
     flowAccum: new Float32Array(cellCount),
     waterSurfaceMeters: new Float32Array(cellCount),
     waterDepthMeters: new Float32Array(cellCount),

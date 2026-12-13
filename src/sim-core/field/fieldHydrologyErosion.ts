@@ -240,12 +240,12 @@ function runFieldPriorityFloodAndFlow(
       seenComp[i] = 1;
       compQueue[tail++] = i;
       let precipSum = 0;
-      let maxSpill = spillSurface[i];
+      let minSpill = spillSurface[i];
 
       while (head < tail) {
         const u = compQueue[head++];
         precipSum += work.precipMmYr[u];
-        if (spillSurface[u] > maxSpill) maxSpill = spillSurface[u];
+        if (spillSurface[u] < minSpill) minSpill = spillSurface[u];
         const ur = (u / N) | 0;
         const uc = u - ur * N;
         for (let d = 0; d < 8; d++) {
@@ -265,8 +265,20 @@ function runFieldPriorityFloodAndFlow(
         for (let k = 0; k < tail; k++) {
           const cIdx = compQueue[k];
           work.isLake[cIdx] = 1;
-          work.waterSurfaceMeters[cIdx] = maxSpill;
-          work.waterDepthMeters[cIdx] = Math.max(0, maxSpill - rawElev[cIdx]);
+          work.waterSurfaceMeters[cIdx] = Math.max(rawElev[cIdx], minSpill);
+          work.waterDepthMeters[cIdx] = Math.max(0, minSpill - rawElev[cIdx]);
+        }
+      }
+    }
+
+    // Preserve inherited L2 inland lakes (C2 fix): still water even when spill rim lies outside L3 box
+    for (let i = 0; i < cellCount; i++) {
+      if (work.inheritedIsLake[i] === 1 && rawElev[i] > 0) {
+        const surf = Math.max(rawElev[i], work.inheritedWaterSurf[i]);
+        if (surf > rawElev[i] + 0.05) {
+          work.isLake[i] = 1;
+          work.waterSurfaceMeters[i] = surf;
+          work.waterDepthMeters[i] = surf - rawElev[i];
         }
       }
     }
@@ -502,7 +514,10 @@ export function applyFieldMicroErosion(
         const sumEx = e0 + e1 + e2 + e3;
         if (sumEx > 0) {
           const maxEx = Math.max(e0, e1, e2, e3);
-          const moveTotal = Math.min(maxEx * 0.45, sumEx * 0.25) * rate;
+          // Clamp talus removal so inland cells > 0.15m never drop below 0.12m sea-level floor (I3)
+          const availLand = Math.max(0, h - 0.12);
+          const moveTotal = Math.min(availLand, Math.min(maxEx * 0.45, sumEx * 0.25) * rate);
+          if (moveTotal <= 0) continue;
           const curSed = sedimentMeters[idx];
           const fromSed = Math.min(curSed, moveTotal);
           dSed[idx] -= fromSed;
@@ -561,12 +576,31 @@ export function computeFieldHydrologyAndRapids(
     }
   }
 
+  // Protect lake spill-rim cells from undercutting below the adjacent lake's water surface (I2)
+  const lakeRimMinElev = new Float32Array(cellCount);
+  for (let r = 1; r < N - 1; r++) {
+    const rowOff = r * N;
+    for (let c = 1; c < N - 1; c++) {
+      const idx = rowOff + c;
+      if (work.isLake[idx] !== 1) continue;
+      const lakeSurf = work.waterSurfaceMeters[idx];
+      for (let d = 0; d < 8; d++) {
+        const nb = (r + DR[d]) * N + (c + DC[d]);
+        if (work.isLake[nb] === 0 && lakeSurf > lakeRimMinElev[nb]) {
+          lakeRimMinElev[nb] = lakeSurf;
+        }
+      }
+    }
+  }
+
   // Sculpt real-width L3 streams/rivers & merge inherited L2 river water smoothly
   const bestDepth = new Float32Array(cellCount);
   const bestSurf = new Float32Array(cellCount);
   const bestBedSlope = new Float32Array(cellCount);
   const isCenterline = new Uint8Array(cellCount);
   const FLOW_THRESH = 25; // ~0.8 m^3/s creek shows real width at 2m/px!
+  // Physical meter cap (~120 m half-width) rather than fixed cell count so 512 & 1024 keep identical river widths (I4)
+  const maxChanCells = Math.max(8, Math.min(96, Math.ceil(120 / cellSizeM)));
 
   for (let r = 0; r < N; r++) {
     const rowOff = r * N;
@@ -576,7 +610,7 @@ export function computeFieldHydrologyAndRapids(
       if (flow < FLOW_THRESH || rawElev[idx] <= 0 || work.isLake[idx] === 1) continue;
 
       const qM3s = flow / 31.5576;
-      const widthM = clamp(7.2 * Math.pow(qM3s, 0.45), 3.0, 420);
+      const widthM = clamp(7.2 * Math.pow(qM3s, 0.45), 3.0, 240);
       const depthM = clamp(0.42 * Math.pow(qM3s, 0.35), 0.25, 18);
       const halfWidthM = widthM * 0.5;
       const refSurf = Math.max(0.2, riverRefSurf[idx]);
@@ -592,7 +626,7 @@ export function computeFieldHydrologyAndRapids(
         bedSlope = Math.max(0.0005, (riverRefSurf[idx] - riverRefSurf[rec]) / distM);
       }
 
-      const rChan = Math.min(20, Math.max(1, Math.ceil(halfWidthM / cellSizeM)));
+      const rChan = Math.min(maxChanCells, Math.max(1, Math.ceil(halfWidthM / cellSizeM)));
       const rMin = Math.max(0, r - rChan);
       const rMax = Math.min(N - 1, r + rChan);
       const cMin = Math.max(0, c - rChan);
@@ -645,8 +679,9 @@ export function computeFieldHydrologyAndRapids(
     const dChan = bestDepth[i];
     if (dChan > 0) {
       const surf = bestSurf[i];
-      // Enforce strictly positive sea-level floor for all inland rivers (Review Focus #2)
-      const minInlandBed = raw > 0.3 ? 0.12 : 0.03;
+      // Enforce strictly positive sea-level floor for inland rivers & protect lake spill rims (I2, Review Focus #2)
+      const rimFloor = lakeRimMinElev[i] > 0 ? lakeRimMinElev[i] - 0.1 : 0;
+      const minInlandBed = Math.max(raw > 0.3 ? 0.12 : 0.03, rimFloor);
       const targetBed = Math.max(minInlandBed, surf - dChan, raw - Math.min(12, dChan * 1.4 + 4));
       const carve = raw - targetBed;
       if (carve > 0) {
@@ -678,16 +713,47 @@ export function computeFieldHydrologyAndRapids(
         const S = Math.max(0.001, bestBedSlope[i]);
         const v = clamp((1 / MANNING_N) * Math.pow(Math.min(6, depth), 2 / 3) * Math.sqrt(S), 0.05, 12.0);
         work.flowVelocityMs[i] = v;
-        // Whitewater foam builds on fast turbulent rapids (v > 1.3 m/s or steep cascades S > 0.06)
         const foam = clamp((v - 1.3) / 3.0 + Math.max(0, S - 0.05) * 3.5, 0, 1);
         work.rapidFoam[i] = foam;
       }
-    } else if (work.inheritedWaterDepth[i] > 0.25 && work.inheritedWaterSurf[i] > raw + 0.08) {
-      // Preserve smooth L2 broad river/estuary water surface where D8 centerline didn't cover wide meanders
+    } else if (
+      work.inheritedIsLake[i] === 0 &&
+      work.inheritedWaterDepth[i] > 0.25 &&
+      work.inheritedWaterSurf[i] > raw + 0.08
+    ) {
+      // Preserve smooth L2 broad river water surface where D8 centerline didn't cover wide meanders
       const surf = work.inheritedWaterSurf[i];
       work.waterSurfaceMeters[i] = surf;
       work.waterDepthMeters[i] = Math.max(0, surf - raw);
       work.flowVelocityMs[i] = 0.6;
+    }
+  }
+
+  // Smooth river waterSurfaceMeters across connected non-lake wet cells (3 passes) to eliminate
+  // vertical step curtains where carved D8 channels meet inherited L2 river water surfaces (I4)
+  const tmpSurf = new Float32Array(cellCount);
+  for (let pass = 0; pass < 3; pass++) {
+    tmpSurf.set(work.waterSurfaceMeters);
+    for (let r = 1; r < N - 1; r++) {
+      const rowOff = r * N;
+      for (let c = 1; c < N - 1; c++) {
+        const idx = rowOff + c;
+        if (work.waterDepthMeters[idx] <= 0.05 || work.isLake[idx] === 1) continue;
+        const elevC = work.bedrockMeters[idx] + work.sedimentMeters[idx];
+        if (elevC <= 0) continue;
+
+        let sum = tmpSurf[idx] * 2;
+        let wSum = 2;
+        const n0 = idx - N, n1 = idx + N, n2 = idx - 1, n3 = idx + 1;
+        if (work.waterDepthMeters[n0] > 0.05) { sum += tmpSurf[n0]; wSum += 1; }
+        if (work.waterDepthMeters[n1] > 0.05) { sum += tmpSurf[n1]; wSum += 1; }
+        if (work.waterDepthMeters[n2] > 0.05) { sum += tmpSurf[n2]; wSum += 1; }
+        if (work.waterDepthMeters[n3] > 0.05) { sum += tmpSurf[n3]; wSum += 1; }
+
+        const smoothed = Math.max(elevC + 0.08, sum / wSum);
+        work.waterSurfaceMeters[idx] = smoothed;
+        work.waterDepthMeters[idx] = smoothed - elevC;
+      }
     }
   }
 

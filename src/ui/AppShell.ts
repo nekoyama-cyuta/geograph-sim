@@ -612,11 +612,22 @@ export class AppShell {
       this.fieldScene.setExaggeration(v);
     });
 
-    (this.root.querySelector('#ts-field-cam-orbit') as HTMLButtonElement).addEventListener('click', () => {
+    const camOrbitBtn = this.root.querySelector('#ts-field-cam-orbit') as HTMLButtonElement;
+    const camWalkBtn = this.root.querySelector('#ts-field-cam-walk') as HTMLButtonElement;
+    const syncWalkButtons = (mode: 'orbit' | 'walk') => {
+      camOrbitBtn.className = `ts-btn ${mode === 'orbit' ? 'ts-btn-primary' : 'ts-btn-secondary'}`;
+      camWalkBtn.className = `ts-btn ${mode === 'walk' ? 'ts-btn-primary' : 'ts-btn-secondary'}`;
+    };
+    syncWalkButtons('orbit');
+    camOrbitBtn.addEventListener('click', () => {
+      camOrbitBtn.blur();
       this.fieldScene.setCameraMode('orbit');
+      syncWalkButtons('orbit');
     });
-    (this.root.querySelector('#ts-field-cam-walk') as HTMLButtonElement).addEventListener('click', () => {
+    camWalkBtn.addEventListener('click', () => {
+      camWalkBtn.blur();
       this.fieldScene.setCameraMode('walk');
+      syncWalkButtons('walk');
     });
 
     const toggleVeg = this.root.querySelector('#ts-toggle-veg') as HTMLInputElement;
@@ -912,10 +923,9 @@ export class AppShell {
     const colors = computeFieldOverlayColors(this.currentFieldState, standardFantasyProfile, this.fieldOverlayMode);
     this.fieldScene.setPbrMode(this.fieldOverlayMode === 'normal');
     this.fieldScene.updateVertexColors(colors);
+    // Hide translucent water mesh in 'velocity' mode so the riverbed velocity heatmap is crisp (M5)
     this.fieldScene.setWaterVisible(
-      this.fieldOverlayMode === 'normal' ||
-        this.fieldOverlayMode === 'elevation' ||
-        this.fieldOverlayMode === 'velocity',
+      this.fieldOverlayMode === 'normal' || this.fieldOverlayMode === 'elevation',
     );
   }
 
@@ -1180,6 +1190,12 @@ export class AppShell {
       const colors = computeFieldOverlayColors(this.currentFieldState, standardFantasyProfile, this.fieldOverlayMode);
       this.fieldScene.setPbrMode(this.fieldOverlayMode === 'normal');
       this.fieldScene.updateField(this.currentFieldState, colors);
+      const camOrbitBtn = this.root.querySelector('#ts-field-cam-orbit') as HTMLButtonElement | null;
+      const camWalkBtn = this.root.querySelector('#ts-field-cam-walk') as HTMLButtonElement | null;
+      if (camOrbitBtn && camWalkBtn) {
+        camOrbitBtn.className = 'ts-btn ts-btn-primary';
+        camWalkBtn.className = 'ts-btn ts-btn-secondary';
+      }
       this.refreshFieldOverlay();
 
       const cellM = (res.state.cellSizeKm * 1000).toFixed(2);

@@ -79,12 +79,12 @@ function assertFieldSanity(state: ReturnType<typeof runFieldPipeline>): void {
   // Verify scatter placement physical constraints (Review Focus #3)
   const sc = state.scatter;
   const W = state.width;
-  const halfSpanM = state.spanKm * 500;
-  const cellM = state.cellSizeKm * 1000;
+  const spanM = state.spanKm * 1000;
+  const halfSpanM = spanM * 0.5;
   for (let k = 0; k < sc.count; k++) {
     const kind = sc.kind[k];
-    const col = Math.max(0, Math.min(W - 1, Math.round((sc.xMeters[k] + halfSpanM) / cellM)));
-    const row = Math.max(0, Math.min(W - 1, Math.round((sc.zMeters[k] + halfSpanM) / cellM)));
+    const col = Math.max(0, Math.min(W - 1, Math.round(((sc.xMeters[k] + halfSpanM) / spanM) * (W - 1))));
+    const row = Math.max(0, Math.min(W - 1, Math.round(((sc.zMeters[k] + halfSpanM) / spanM) * (W - 1))));
     const idx = row * W + col;
     if (kind === ScatterKind.ConiferTree || kind === ScatterKind.BroadleafTree) {
       if (state.waterDepthMeters[idx] > 0.08) {

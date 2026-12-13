@@ -359,23 +359,40 @@ export function generateFieldScatter(
 ): FieldScatterBuffers {
   const W = state.width;
   const H = state.height;
-  const cellSizeM = state.cellSizeKm * 1000;
-  const halfSpanM = state.spanKm * 500;
-  const MAX_ITEMS = 18000;
+  const spanM = state.spanKm * 1000;
+  const halfSpanM = spanM * 0.5;
+  const invW1 = W > 1 ? 1 / (W - 1) : 1;
+  const invH1 = H > 1 ? 1 / (H - 1) : 1;
+  // I5 fix: stride ceil(W / 134) + MAX_ITEMS 24000 prevents southern row cutoff even at 1024x1024 dense forest
+  const MAX_ITEMS = 24000;
 
   const rng = createRng(`${seed}:l3-scatter:${state.centerCol}:${state.centerRow}:${W}`);
 
   const rockRgbMap = new Map<number, [number, number, number]>();
   for (const r of profile.lithology) rockRgbMap.set(r.id, hexToRgb255(r.colorHex));
 
-  // Stratified grid stride keeps total count well-proportioned across 64..1024 resolutions
-  const stride = Math.max(1, Math.round(W / 140));
+  const stride = Math.max(1, Math.ceil(W / 134));
   const xs: number[] = [];
   const ys: number[] = [];
   const zs: number[] = [];
   const kinds: number[] = [];
   const scales: number[] = [];
   const rgbs: number[] = [];
+
+  // Bilinear elevation at exact jittered (cf, rf) so scatter sits flush on steep slopes (Minor #1)
+  const sampleBilinearElev = (cf: number, rf: number): number => {
+    const c0 = Math.max(0, Math.min(W - 1, Math.floor(cf)));
+    const r0 = Math.max(0, Math.min(H - 1, Math.floor(rf)));
+    const c1 = Math.min(W - 1, c0 + 1);
+    const r1 = Math.min(H - 1, r0 + 1);
+    const fx = cf - c0;
+    const fy = rf - r0;
+    const e00 = state.bedrockMeters[r0 * W + c0] + state.sedimentMeters[r0 * W + c0];
+    const e10 = state.bedrockMeters[r0 * W + c1] + state.sedimentMeters[r0 * W + c1];
+    const e01 = state.bedrockMeters[r1 * W + c0] + state.sedimentMeters[r1 * W + c0];
+    const e11 = state.bedrockMeters[r1 * W + c1] + state.sedimentMeters[r1 * W + c1];
+    return e00 * (1 - fx) * (1 - fy) + e10 * fx * (1 - fy) + e01 * (1 - fx) * fy + e11 * fx * fy;
+  };
 
   const pushItem = (
     xM: number,
@@ -424,8 +441,12 @@ export function generateFieldScatter(
       const wFor = state.splatWeights[sOff + SurfaceCoverId.ForestFloor] / 255;
       const wSnw = state.splatWeights[sOff + SurfaceCoverId.SnowIce] / 255;
 
-      const xM = (jc + (rng.nextFloat() - 0.5) * 0.7) * cellSizeM - halfSpanM;
-      const zM = (jr + (rng.nextFloat() - 0.5) * 0.7) * cellSizeM - halfSpanM;
+      const cf = Math.max(0, Math.min(W - 1, jc + (rng.nextFloat() - 0.5) * 0.7));
+      const rf = Math.max(0, Math.min(H - 1, jr + (rng.nextFloat() - 0.5) * 0.7));
+      const jIdx = Math.round(rf) * W + Math.round(cf);
+      const xM = cf * invW1 * spanM - halfSpanM;
+      const zM = rf * invH1 * spanM - halfSpanM;
+      const exactElev = sampleBilinearElev(cf, rf);
       const roll = rng.nextFloat();
 
       // 1. River cobbles on wet banks, gravel bars, and shallow rapids (< 0.55 m deep)
@@ -435,7 +456,7 @@ export function generateFieldScatter(
           const shade = 0.72 + rng.nextFloat() * 0.25;
           pushItem(
             xM,
-            elev,
+            exactElev,
             zM,
             ScatterKind.RiverCobble,
             0.55 + rng.nextFloat() * 1.4,
@@ -447,8 +468,8 @@ export function generateFieldScatter(
         }
       }
 
-      // Skip deeper water for terrestrial scatter
-      if (wd > 0.05) continue;
+      // Skip deeper water for terrestrial scatter (check both source cell & jittered landing cell!)
+      if (wd > 0.05 || state.waterDepthMeters[jIdx] > 0.05 || state.isLake[jIdx] === 1) continue;
 
       // 2. Boulders on talus scree slopes & cliff aprons
       if (wTal > 0.22 && slope > 0.24 && slope < 0.85 && roll < wTal * 0.55) {
@@ -456,7 +477,7 @@ export function generateFieldScatter(
         const shade = 0.78 + rng.nextFloat() * 0.3;
         pushItem(
           xM,
-          elev,
+          exactElev,
           zM,
           ScatterKind.Boulder,
           1.1 + rng.nextFloat() * 3.0,
@@ -472,7 +493,7 @@ export function generateFieldScatter(
         const rockRgb = rockRgbMap.get(state.rockType[idx]) ?? [115, 112, 108];
         pushItem(
           xM,
-          elev,
+          exactElev,
           zM,
           ScatterKind.OutcropRock,
           1.4 + rng.nextFloat() * 2.8,
@@ -497,7 +518,7 @@ export function generateFieldScatter(
         if (isConifer) {
           pushItem(
             xM,
-            elev,
+            exactElev,
             zM,
             ScatterKind.ConiferTree,
             7.0 + rng.nextFloat() * 9.0,
@@ -509,7 +530,7 @@ export function generateFieldScatter(
           const lush = biome === BiomeId.TropicalRainforest ? 1.1 : 1.0;
           pushItem(
             xM,
-            elev,
+            exactElev,
             zM,
             ScatterKind.BroadleafTree,
             6.5 + rng.nextFloat() * 8.5,
@@ -529,7 +550,7 @@ export function generateFieldScatter(
         if (isShrub) {
           pushItem(
             xM,
-            elev,
+            exactElev,
             zM,
             ScatterKind.Shrub,
             1.6 + rng.nextFloat() * 2.2,
@@ -540,7 +561,7 @@ export function generateFieldScatter(
         } else {
           pushItem(
             xM,
-            elev,
+            exactElev,
             zM,
             ScatterKind.GrassTuft,
             0.7 + rng.nextFloat() * 1.0,

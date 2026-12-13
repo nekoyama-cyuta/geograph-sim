@@ -40,6 +40,7 @@ export function computeFieldDiagnostics(
   const elev = new Float32Array(n);
 
   let landCount = 0;
+  let lakeCount = 0;
   let walkableCount = 0;
   let steepCount = 0;
   let cliffCount = 0;
@@ -66,7 +67,9 @@ export function computeFieldDiagnostics(
     if (e > 0) {
       landCount++;
       if (wd > maxInlandDepth) maxInlandDepth = wd;
-      if (state.isLake[i] === 0) {
+      if (state.isLake[i] === 1) {
+        lakeCount++;
+      } else {
         slopeSumLand += (state.slopeRad[i] * 180) / Math.PI;
       }
     }
@@ -116,13 +119,14 @@ export function computeFieldDiagnostics(
     warnings.push(`歩行可能領域が極端に少ない地形です (${(walkableRatio * 100).toFixed(1)}%)`);
   }
 
+  const nonLakeLand = Math.max(0, landCount - lakeCount);
   return {
     landRatio: n > 0 ? landCount / n : 0,
     minElevationM: Number.isFinite(minE) ? minE : 0,
     maxElevationM: Number.isFinite(maxE) ? maxE : 0,
     meanElevationM,
     reliefStdM,
-    meanSlopeDeg: landCount > 0 ? slopeSumLand / landCount : 0,
+    meanSlopeDeg: nonLakeLand > 0 ? slopeSumLand / nonLakeLand : 0,
     walkableRatio,
     steepRatio,
     cliffRatio,

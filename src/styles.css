@@ -296,6 +296,9 @@ html, body, #app {
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
   background: rgba(12, 20, 36, 0.88);
   border: 1px solid rgba(56, 189, 248, 0.45);
   color: #e0f2fe;

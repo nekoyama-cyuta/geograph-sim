@@ -141,6 +141,7 @@ export interface FieldWorkGrid {
   readonly riverCorridorMask: Float32Array;
   readonly inheritedWaterDepth: Float32Array;
   readonly inheritedWaterSurf: Float32Array;
+  readonly inheritedIsLake: Uint8Array;
   readonly flowAccum: Float32Array;
   readonly waterSurfaceMeters: Float32Array;
   readonly waterDepthMeters: Float32Array;

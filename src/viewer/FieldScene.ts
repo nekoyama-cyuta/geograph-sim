@@ -23,7 +23,8 @@ export class FieldScene {
   private container: HTMLElement | null = null;
   private renderer: THREE.WebGLRenderer | null = null;
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(52, 1, 0.002, 50);
+  // Near = 0.0004 (0.2m at 1:1 scale) prevents close-up slope clipping during 1.7m walk mode (M3)
+  private camera = new THREE.PerspectiveCamera(52, 1, 0.0004, 50);
   private controls: OrbitControls | null = null;
 
   private terrainMesh: THREE.Mesh | null = null;
@@ -110,9 +111,10 @@ export class FieldScene {
     const dom = this.renderer.domElement;
     dom.addEventListener('pointermove', this.onPointerMove);
     dom.addEventListener('pointerdown', this.onPointerDown);
-    dom.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
 
     if (this.active) {
       this.lastFrameMs = performance.now();
@@ -331,6 +333,8 @@ export class FieldScene {
       this.scene.remove(this.rockInstanced);
       this.rockInstanced.geometry.dispose();
       (this.rockInstanced.material as THREE.Material).dispose();
+      // C1 fix: release InstancedMesh instanceMatrix & instanceColor GPU buffers
+      this.rockInstanced.dispose();
       this.rockInstanced = null;
     }
     this.disposeTextures();
@@ -485,27 +489,43 @@ export class FieldScene {
             float triRock = mix(rockXZ, (rockZY * wn.x + rockXY * wn.z) / sideWeight, smoothstep(0.15, 0.55, steep));
             float bedBands = 0.80 + 0.36 * sin(mp.y * 1.65 + strata * 6.283 + triRock * 2.2);
 
-            // High-frequency gravel, soil, grass, and forest floor micro-textures
-            float fineGrain = tsNoise2(mp.xz * 2.6);
-            float medPatch = tsNoise2(mp.xz * 0.32);
-            float tuftGrain = tsNoise2(mp.xz * 1.45) * 0.55 + fineGrain * 0.45;
+            // High-frequency gravel, soil, grass, and forest floor micro-textures (3 octaves down to ~15 cm!)
+            float fineGrain = tsNoise2(mp.xz * 2.8);
+            float microGrain = tsNoise2(mp.xz * 8.5);
+            float medPatch = tsNoise2(mp.xz * 0.36);
+            float tuftGrain = tsNoise2(mp.xz * 1.55) * 0.45 + fineGrain * 0.35 + microGrain * 0.20;
 
             float modFactor =
-              s0.r * (0.72 + 0.48 * triRock) * bedBands +
-              s0.g * (0.76 + 0.44 * fineGrain) +
-              s0.b * (0.82 + 0.32 * (fineGrain * 0.7 + medPatch * 0.3)) +
-              s0.a * (0.76 + 0.36 * medPatch) +
-              s1.r * (0.82 + 0.34 * tuftGrain) +
-              s1.g * (0.74 + 0.42 * (medPatch * 0.6 + fineGrain * 0.4)) +
-              s1.b * (0.94 + 0.10 * fineGrain) +
+              s0.r * (0.62 + 0.58 * triRock) * bedBands +
+              s0.g * (0.64 + 0.56 * (fineGrain * 0.6 + microGrain * 0.4)) +
+              s0.b * (0.72 + 0.44 * (fineGrain * 0.5 + microGrain * 0.3 + medPatch * 0.2)) +
+              s0.a * (0.68 + 0.48 * (medPatch * 0.55 + microGrain * 0.45)) +
+              s1.r * (0.72 + 0.48 * tuftGrain) +
+              s1.g * (0.64 + 0.54 * (medPatch * 0.45 + fineGrain * 0.3 + microGrain * 0.25)) +
+              s1.b * (0.90 + 0.16 * microGrain) +
               s1.a * 1.0;
 
-            diffuseColor.rgb *= clamp(modFactor, 0.58, 1.32);
+            diffuseColor.rgb *= clamp(modFactor, 0.50, 1.38);
             // Subtle shaded-slope moss enrichment on forest/rock faces
-            float moss = clamp(-aspect, 0.0, 1.0) * (s1.g * 0.5 + s0.r * 0.25) * 0.14;
+            float moss = clamp(-aspect, 0.0, 1.0) * (s1.g * 0.5 + s0.r * 0.25) * 0.16;
             diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.14, 0.30, 0.13), moss);
             // Capillary shoreline damp darkening (wet sand/rock looks darker & richer)
-            diffuseColor.rgb *= (1.0 - wetness * 0.34 * (1.0 - s1.a));
+            diffuseColor.rgb *= (1.0 - wetness * 0.36 * (1.0 - s1.a));
+          }`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          if (uUsePbrSplat > 0.5) {
+            vec4 s0n = texture2D(uSplat0, vFieldUv);
+            vec4 s1n = texture2D(uSplat1, vFieldUv);
+            vec2 mpxz = vWorldPosPbr.xz * 500.0;
+            float nC = tsNoise2(mpxz * 3.2) * 0.6 + tsNoise2(mpxz * 9.0) * 0.4;
+            float nX = tsNoise2((mpxz + vec2(0.18, 0.0)) * 3.2) * 0.6 + tsNoise2((mpxz + vec2(0.18, 0.0)) * 9.0) * 0.4;
+            float nZ = tsNoise2((mpxz + vec2(0.0, 0.18)) * 3.2) * 0.6 + tsNoise2((mpxz + vec2(0.0, 0.18)) * 9.0) * 0.4;
+            float bumpAmp = (s0n.r * 0.34 + s0n.g * 0.30 + s0n.b * 0.20 + s0n.a * 0.16 + s1n.r * 0.22 + s1n.g * 0.24) * (1.0 - s1n.a);
+            vec3 bumpDelta = vec3((nC - nX) * bumpAmp, 0.0, (nC - nZ) * bumpAmp);
+            normal = normalize(normal + (viewMatrix * vec4(bumpDelta, 0.0)).xyz);
           }`,
         )
         .replace(
@@ -697,10 +717,11 @@ export class FieldScene {
         const x0 = (c / (W - 1)) * WORLD_SPAN - half;
         const x1 = ((c + 1) / (W - 1)) * WORLD_SPAN - half;
 
-        const c00 = waterColor(w00 ? i00 : w10 ? i10 : w01 ? i01 : i11);
-        const c10 = waterColor(w10 ? i10 : i00);
-        const c01 = waterColor(w01 ? i01 : i00);
-        const c11 = waterColor(w11 ? i11 : i00);
+        const fallbackIdx = w00 ? i00 : w10 ? i10 : w01 ? i01 : i11;
+        const c00 = waterColor(w00 ? i00 : fallbackIdx);
+        const c10 = waterColor(w10 ? i10 : fallbackIdx);
+        const c01 = waterColor(w01 ? i01 : fallbackIdx);
+        const c11 = waterColor(w11 ? i11 : fallbackIdx);
 
         verts.push(x0, y00, z0, x0, y01, z1, x1, y10, z0);
         cols.push(c00[0], c00[1], c00[2], c01[0], c01[1], c01[2], c10[0], c10[1], c10[2]);
@@ -744,6 +765,8 @@ export class FieldScene {
       this.scene.remove(this.rockInstanced);
       this.rockInstanced.geometry.dispose();
       (this.rockInstanced.material as THREE.Material).dispose();
+      // C1 fix: release InstancedMesh instanceMatrix & instanceColor GPU buffers
+      this.rockInstanced.dispose();
       this.rockInstanced = null;
     }
     if (!this.currentState) return;
@@ -942,25 +965,52 @@ export class FieldScene {
     return null;
   }
 
+  private mapWalkCode(e: KeyboardEvent): string | null {
+    switch (e.code) {
+      case 'KeyW': case 'ArrowUp': return 'fwd';
+      case 'KeyS': case 'ArrowDown': return 'back';
+      case 'KeyA': case 'ArrowLeft': return 'left';
+      case 'KeyD': case 'ArrowRight': return 'right';
+      case 'KeyQ': return 'down';
+      case 'KeyE': case 'Space': return 'up';
+      case 'KeyR': return 'ground';
+      case 'ShiftLeft': case 'ShiftRight': return 'shift';
+      default: return null;
+    }
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
     if (!this.active || this.cameraMode !== 'walk') return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    const k = e.key.toLowerCase();
-    if (k === 'r') {
+    const action = this.mapWalkCode(e);
+    if (!action) return;
+    // I1 fix: prevent Space from clicking focused buttons or Arrow keys scrolling the sidebar
+    e.preventDefault();
+    if (action === 'ground') {
       this.walkHoverM = 0;
       this.syncWalkCamera();
       return;
     }
-    this.walkKeys.add(k);
+    this.walkKeys.add(action);
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
-    this.walkKeys.delete(e.key.toLowerCase());
+    const action = this.mapWalkCode(e);
+    if (action) this.walkKeys.delete(action);
+  };
+
+  private onWindowBlur = (): void => {
+    this.walkKeys.clear();
+    this.walkDragging = false;
   };
 
   private onPointerMove = (e: PointerEvent): void => {
     if (this.cameraMode === 'walk' && this.walkDragging) {
+      if ((e.buttons & 1) === 0) {
+        this.walkDragging = false;
+        return;
+      }
       const dx = e.clientX - this.walkDragLast.x;
       const dy = e.clientY - this.walkDragLast.y;
       this.walkDragLast = { x: e.clientX, y: e.clientY };
@@ -983,7 +1033,7 @@ export class FieldScene {
 
   private onPointerUp = (e: PointerEvent): void => {
     this.walkDragging = false;
-    if (!this.pickCallback) return;
+    if (!this.pickCallback || !this.renderer || e.target !== this.renderer.domElement) return;
     const moved = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
     if (moved < 5) {
       this.pickCallback(this.pickCellFromEvent(e), true);
@@ -998,15 +1048,15 @@ export class FieldScene {
 
     let fwd = 0;
     let right = 0;
-    if (this.walkKeys.has('w') || this.walkKeys.has('arrowup')) fwd += 1;
-    if (this.walkKeys.has('s') || this.walkKeys.has('arrowdown')) fwd -= 1;
-    if (this.walkKeys.has('d') || this.walkKeys.has('arrowright')) right += 1;
-    if (this.walkKeys.has('a') || this.walkKeys.has('arrowleft')) right -= 1;
+    if (this.walkKeys.has('fwd')) fwd += 1;
+    if (this.walkKeys.has('back')) fwd -= 1;
+    if (this.walkKeys.has('right')) right += 1;
+    if (this.walkKeys.has('left')) right -= 1;
 
-    if (this.walkKeys.has('e') || this.walkKeys.has(' ')) {
+    if (this.walkKeys.has('up')) {
       this.walkHoverM = Math.min(40, this.walkHoverM + 12 * dtSec);
     }
-    if (this.walkKeys.has('q')) {
+    if (this.walkKeys.has('down')) {
       this.walkHoverM = Math.max(0, this.walkHoverM - 14 * dtSec);
     }
 
@@ -1055,12 +1105,13 @@ export class FieldScene {
     this.resizeObserver?.disconnect();
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('blur', this.onWindowBlur);
     this.clear();
     if (this.renderer) {
       const dom = this.renderer.domElement;
       dom.removeEventListener('pointermove', this.onPointerMove);
       dom.removeEventListener('pointerdown', this.onPointerDown);
-      dom.removeEventListener('pointerup', this.onPointerUp);
       this.renderer.dispose();
       dom.remove();
     }
