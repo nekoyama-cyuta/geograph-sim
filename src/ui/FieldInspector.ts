@@ -5,11 +5,13 @@ import type { WorldviewProfile } from '../sim-core/worldview/types';
 export class FieldInspector {
   private el: HTMLElement;
   private pinnedCell: number | null = null;
+  private tierLabel: string;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, tierLabel = 'L3') {
+    this.tierLabel = tierLabel;
     this.el = document.createElement('div');
     this.el.className = 'ts-inspector-float';
-    this.el.innerHTML = `<div class="ts-section-title">L3 地点インスペクター</div><div class="ts-status">フィールド地形にカーソルを合わせるかクリックして調査</div>`;
+    this.el.innerHTML = `<div class="ts-section-title">${this.tierLabel} 地点インスペクター</div><div class="ts-status">地形にカーソルを合わせるかクリックして調査</div>`;
     container.appendChild(this.el);
   }
 
@@ -19,7 +21,7 @@ export class FieldInspector {
 
   clear(): void {
     this.pinnedCell = null;
-    this.el.innerHTML = `<div class="ts-section-title">L3 地点インスペクター</div><div class="ts-status">フィールド地形にカーソルを合わせるかクリックして調査</div>`;
+    this.el.innerHTML = `<div class="ts-section-title">${this.tierLabel} 地点インスペクター</div><div class="ts-status">地形にカーソルを合わせるかクリックして調査</div>`;
   }
 
   update(
@@ -56,12 +58,13 @@ export class FieldInspector {
     const walkName = WALKABILITY_NAMES[state.walkability[idx]] ?? '-';
     const costLabel = state.moveCost[idx] >= 99 ? '通行不可' : `×${state.moveCost[idx].toFixed(1)}`;
     const pinTag = this.pinnedCell === idx ? ' 📌' : '';
+    const distFmt = state.spanKm < 0.3 ? 1 : 0;
 
     this.el.innerHTML = `
-      <div class="ts-section-title">L3 地点 (${col}, ${row})${pinTag}</div>
+      <div class="ts-section-title">${this.tierLabel} 地点 (${col}, ${row})${pinTag}</div>
       <div class="ts-kv-grid">
         <span class="ts-kv-key">中心からの距離</span>
-        <span class="ts-kv-val">東 ${xM >= 0 ? '+' : ''}${xM.toFixed(0)} m / 北 ${yM >= 0 ? '+' : ''}${yM.toFixed(0)} m</span>
+        <span class="ts-kv-val">東 ${xM >= 0 ? '+' : ''}${xM.toFixed(distFmt)} m / 北 ${yM >= 0 ? '+' : ''}${yM.toFixed(distFmt)} m</span>
         <span class="ts-kv-key">標高 (基盤+堆積)</span>
         <span class="ts-kv-val">${elev.toFixed(2)} m (+${sediment.toFixed(2)} m)</span>
         <span class="ts-kv-key">歩行性 / 移動コスト</span>

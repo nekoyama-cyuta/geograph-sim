@@ -102,7 +102,7 @@ export function computeFieldSurfaceAndWalkability(
     centerLat,
   } = work;
 
-  const cellSizeM = Math.max(0.5, cellSizeKm * 1000);
+  const cellSizeM = Math.max(0.05, cellSizeKm * 1000);
   const inv2d = 1 / (2 * cellSizeM);
   const lapse = profile.planetPhysics.lapseRateCPerKm;
   const hemiSign = centerLat >= 0 ? 1 : -1;
@@ -129,14 +129,19 @@ export function computeFieldSurfaceAndWalkability(
   const quantW = new Int32Array(8);
   const fracRem = new Float32Array(8);
 
+  const r3Max = N - 1;
   for (let r = 0; r < N; r++) {
     const rUp = r > 0 ? r - 1 : 0;
     const rDn = r < N - 1 ? r + 1 : N - 1;
+    const rUp3 = r >= 3 ? r - 3 : 0;
+    const rDn3 = r + 3 <= r3Max ? r + 3 : r3Max;
     const rowOff = r * N;
     for (let c = 0; c < N; c++) {
       const idx = rowOff + c;
       const cLt = c > 0 ? c - 1 : 0;
       const cRt = c < N - 1 ? c + 1 : N - 1;
+      const cLt3 = c >= 3 ? c - 3 : 0;
+      const cRt3 = c + 3 <= r3Max ? c + 3 : r3Max;
 
       const h = elev[idx];
       const isOcean = h <= 0;
@@ -148,15 +153,20 @@ export function computeFieldSurfaceAndWalkability(
       const dzdy = (elev[rDn * N + c] - elev[rUp * N + c]) * inv2d;
       const norm = Math.sqrt(dzdx * dzdx + dzdy * dzdy + 1);
       const nSouth = -dzdy / norm;
-      const asp = !isOcean && !lake ? clamp(nSouth * hemiSign * latWeight * 2.2, -1, 1) : 0;
+      const asp = !isOcean && !lake ? clamp(nSouth * hemiSign * latWeight * 2.5, -1, 1) : 0;
       solarAspect[idx] = asp;
+
+      // Multi-scale Laplacian curvature: >0 = concave moisture-collecting gully, <0 = convex wind-scoured dry spur
+      const avg1 = (elev[rUp * N + c] + elev[rDn * N + c] + elev[rowOff + cLt] + elev[rowOff + cRt]) * 0.25;
+      const avg3 = (elev[rUp3 * N + c] + elev[rDn3 * N + c] + elev[rowOff + cLt3] + elev[rowOff + cRt3]) * 0.25;
+      const curv = !isOcean && !lake ? clamp(((avg1 * 0.4 + avg3 * 0.6) - h) / (cellSizeM * 0.42), -1, 1) : 0;
 
       const hPos = h > 0 ? h : 0;
       const basePos = baselineL2Elev[idx] > 0 ? baselineL2Elev[idx] : 0;
-      const t = baselineL2TempC[idx] - ((hPos - basePos) / 1000) * lapse + asp * 1.4;
+      const t = baselineL2TempC[idx] - ((hPos - basePos) / 1000) * lapse + asp * 2.4;
       tempC[idx] = t;
 
-      const p = clamp(baselineL2Precip[idx] * (1 - asp * 0.06) + wetnessMask[idx] * 90, 0, 6000);
+      const p = clamp(baselineL2Precip[idx] * (1 - asp * 0.12 + curv * 0.08) + wetnessMask[idx] * 95, 0, 6000);
       precipMmYr[idx] = p;
 
       const isCoastal =
@@ -168,7 +178,12 @@ export function computeFieldSurfaceAndWalkability(
           elev[rowOff + cRt] <= 0);
 
       const slope = slopeRad[idx];
-      const moist = soilMoisture[idx];
+      // Couple curvature + solar-aspect desiccation directly into soilMoisture (sunlit convex spurs dry out; shaded gullies stay lush)
+      const moist =
+        isOcean || lake || isRiverWater
+          ? 1.0
+          : clamp01(soilMoisture[idx] + curv * 0.22 - asp * 0.16);
+      soilMoisture[idx] = moist;
       const sed = sedimentMeters[idx];
       const hard = clamp01(hardness[idx] || 0.5);
       const wet = wetnessMask[idx];
@@ -233,32 +248,45 @@ export function computeFieldSurfaceAndWalkability(
         rawW[SurfaceCoverId.GravelSand] = (1 - deepBlend) * 0.26;
         rawW[SurfaceCoverId.AlluvialSoil] = (1 - deepBlend) * 0.09;
       } else {
-        const cliffFactor = smoothstep(0.38, 0.74, slope);
+        const cliffFactor = smoothstep(0.36, 0.72, slope);
         const thinSoil = 1 - smoothstep(0.15, 1.8, sed);
-        rawW[SurfaceCoverId.Bedrock] =
-          clamp01(cliffFactor * (0.68 + 0.52 * hard) + thinSoil * smoothstep(0.24, 0.56, slope) * 0.45) * 1.45;
+        const convexRidge = clamp01((-curv - 0.10) / 0.55);
+        const concaveGully = clamp01((curv - 0.08) / 0.55);
+        const sunlitDry = clamp01((asp - 0.12) / 0.65);
+        const shadedCool = clamp01((-asp - 0.10) / 0.65);
 
-        const talusSlope = smoothstep(0.24, 0.44, slope) * (1 - smoothstep(0.66, 0.88, slope));
+        rawW[SurfaceCoverId.Bedrock] =
+          clamp01(
+            cliffFactor * (0.68 + 0.52 * hard) +
+              thinSoil * smoothstep(0.22, 0.54, slope) * 0.48 +
+              convexRidge * smoothstep(0.16, 0.45, slope) * (0.28 + 0.28 * hard),
+          ) * 1.45;
+
+        const talusSlope = smoothstep(0.22, 0.42, slope) * (1 - smoothstep(0.66, 0.88, slope));
         const hasDebris = smoothstep(0.1, 2.5, sed);
-        const alpineBoost = assigned === BiomeId.AlpineMeadow ? 0.32 : 0;
+        const alpineBoost = assigned === BiomeId.AlpineMeadow ? 0.34 : 0;
+        const screeChute = convexRidge * smoothstep(0.18, 0.48, slope) * (0.26 + 0.24 * sunlitDry);
         rawW[SurfaceCoverId.Talus] = clamp01(
-          talusSlope * (0.45 + 0.75 * hasDebris) + alpineBoost * smoothstep(0.16, 0.4, slope),
+          talusSlope * (0.45 + 0.75 * hasDebris) + alpineBoost * smoothstep(0.16, 0.4, slope) + screeChute,
         );
 
         const isDesert = assigned === BiomeId.Desert || assigned === BiomeId.ColdDesert;
         const beachWeight = assigned === BiomeId.CoastalBeach || (isCoastal && slope < 0.25) ? 0.95 : 0;
         const riverBankWeight = wet > 0.25 ? wet * 0.72 : 0;
         const desertWeight = isDesert ? 0.85 * (1 - cliffFactor * 0.6) : 0;
-        rawW[SurfaceCoverId.GravelSand] = clamp01(Math.max(beachWeight, riverBankWeight, desertWeight));
+        const sunlitBareSoil = sunlitDry * convexRidge * smoothstep(0.45, 0.18, moist) * 0.52;
+        rawW[SurfaceCoverId.GravelSand] = clamp01(Math.max(beachWeight, riverBankWeight, desertWeight, sunlitBareSoil));
 
-        const flatMask = 1 - smoothstep(0.10, 0.32, slope);
-        const thickAlluvium = smoothstep(0.9, 5.0, sed);
+        const flatMask = 1 - smoothstep(0.08, 0.28, slope);
+        const thickAlluvium = smoothstep(0.75, 4.5, sed);
         const wetlandBoost = assigned === BiomeId.Wetland ? 1.1 : 0;
         rawW[SurfaceCoverId.AlluvialSoil] = clamp01(
-          wetlandBoost + flatMask * thickAlluvium * smoothstep(0.35, 0.75, moist) * 0.9,
+          wetlandBoost +
+            flatMask * thickAlluvium * smoothstep(0.30, 0.72, moist) * 0.95 +
+            concaveGully * smoothstep(0.28, 0.68, moist) * 0.42,
         );
 
-        const snowTempThresh = 1.2 - asp * 1.4;
+        const snowTempThresh = 1.2 - asp * 2.0;
         const snowProb =
           assigned === BiomeId.Glacier
             ? 1.35
@@ -285,16 +313,20 @@ export function computeFieldSurfaceAndWalkability(
           assigned === BiomeId.Tundra ||
           assigned === BiomeId.AlpineMeadow;
 
+        // Sharp Google-Earth-style aspect & ravine contrast: shaded flanks & concave ravines hold dense dark forest;
+        // sunlit convex ridges dry out into open dry grass / exposed soil.
+        const shelterBoost = 1 + concaveGully * 0.55 + shadedCool * 0.48 - convexRidge * 0.45 - sunlitDry * 0.42;
         const forestSuit = clamp01(
-          (isForestBiome ? 0.95 : 0.18) *
-            smoothstep(320, 950, p) *
+          (isForestBiome ? 0.95 : 0.24 + concaveGully * 0.34 + shadedCool * 0.26) *
+            smoothstep(260, 880, p) *
             smoothstep(-4, 5, t) *
-            (1 - asp * 0.12),
+            clamp(shelterBoost, 0.22, 1.75),
         );
         const grassSuit = clamp01(
-          (isGrassBiome ? 0.90 : isForestBiome ? 0.28 : 0.45) *
-            smoothstep(120, 520, p) *
-            smoothstep(-7, 2, t),
+          (isGrassBiome ? 0.92 : isForestBiome ? 0.26 + sunlitDry * 0.32 + convexRidge * 0.22 : 0.46) *
+            smoothstep(110, 480, p) *
+            smoothstep(-7, 2, t) *
+            (1 + sunlitDry * 0.25 - concaveGully * 0.18),
         );
 
         rawW[SurfaceCoverId.ForestFloor] = vegAllow * forestSuit;
@@ -509,27 +541,50 @@ export function generateFieldScatter(
       // 4. Vegetation (strictly excluded from steep cliffs > 34 deg ~ 0.59 rad & heavy snowpack)
       if (slope > 0.59 || wSnw > 0.55) continue;
 
-      // Coherent ecological grove clustering (~60m groves + ~160m woodland patches -> natural forests & clearings!)
+      // Local concavity check: concave ravines & shaded flanks host dense dark conifer/shrub belts;
+      // exposed sunlit convex spurs thin out into sparse dry grass/scree.
+      const rM = Math.max(0, jr - 2);
+      const rP = Math.min(H - 1, jr + 2);
+      const cM = Math.max(0, jc - 2);
+      const cP = Math.min(W - 1, jc + 2);
+      const avgNbE =
+        (state.bedrockMeters[rM * W + jc] + state.sedimentMeters[rM * W + jc] +
+          state.bedrockMeters[rP * W + jc] + state.sedimentMeters[rP * W + jc] +
+          state.bedrockMeters[jr * W + cM] + state.sedimentMeters[jr * W + cM] +
+          state.bedrockMeters[jr * W + cP] + state.sedimentMeters[jr * W + cP]) * 0.25;
+      const cellM = Math.max(0.1, state.cellSizeKm * 1000);
+      const localCurv = clamp((avgNbE - elev) / (cellM * 0.8), -1, 1);
+      const shelterFactor = clamp(1.0 + localCurv * 0.65 - asp * 0.45, 0.22, 1.85);
+
+      // Coherent ecological grove clustering (adapts smoothly to both 1km L3 and 128m L4 play-area scale!)
+      const isCloseup = spanM < 300;
+      const fG1 = isCloseup ? 0.045 : 0.015;
+      const fG2 = isCloseup ? 0.018 : 0.006;
       const grove =
         0.5 +
-        0.34 * groveNoise.sample3D(xM * 0.015, zM * 0.015, exactElev * 0.012) +
-        0.22 * groveNoise.sample3D(xM * 0.006 + 11.4, zM * 0.006 - 7.1, 3.2);
-      const groveCluster = smoothstep(0.28, 0.72, grove);
+        0.34 * groveNoise.sample3D(xM * fG1, zM * fG1, exactElev * 0.012) +
+        0.22 * groveNoise.sample3D(xM * fG2 + 11.4, zM * fG2 - 7.1, 3.2);
+      const groveCluster = smoothstep(0.26, 0.72, grove);
       // Alpine treeline & soil depth gating: trees thrive in warm/moist soil, fade smoothly near timberline (< 1.5 C)
       const treelineFactor = smoothstep(-0.5, 3.2, temp);
       const soilSupport = smoothstep(0.05, 0.85, state.sedimentMeters[idx] + wFor * 0.8 + wAll * 1.0);
 
-      // Trees: clustered groves on ForestFloor, moist alluvial/riparian margins, gentle-to-moderate slopes
-      const riparianBoost = wet > 0.18 ? 0.30 : 0;
+      // Trees: clustered groves on ForestFloor, moist alluvial/riparian margins, and shaded/concave gullies
+      const riparianBoost = wet > 0.18 ? 0.34 : 0;
+      const ravineTreeBoost = localCurv > 0.12 && state.soilMoisture[idx] > 0.32 ? 0.22 * localCurv : 0;
+      // On 128m close-up, fewer huge tree canopies per grid stride so individual trees & understory shrubs shine
+      const treeDensityScale = isCloseup ? 0.38 : 1.0;
       const treeChance =
-        (wFor * 0.85 + wAll * 0.28 + riparianBoost) *
+        (wFor * 0.88 + wAll * 0.30 + riparianBoost + ravineTreeBoost) *
         (1 - slope / 0.65) *
-        (0.25 + 0.95 * groveCluster) *
+        (0.22 + 0.96 * groveCluster) *
         treelineFactor *
-        (0.35 + 0.65 * soilSupport);
-      if (treeChance > 0.12 && roll < treeChance) {
+        (0.35 + 0.65 * soilSupport) *
+        shelterFactor *
+        treeDensityScale;
+      if (treeChance > 0.09 && roll < treeChance) {
         const coniferBias =
-          biome === BiomeId.Taiga || temp < 7.5 || (asp < -0.2 && temp < 12) ? 0.85 : 0.22;
+          biome === BiomeId.Taiga || temp < 8.5 || (asp < -0.15 && temp < 14) || localCurv > 0.15 ? 0.88 : 0.24;
         const isConifer = rng.nextFloat() < coniferBias;
         const vJitter = 0.85 + rng.nextFloat() * 0.3;
         if (isConifer) {
@@ -538,10 +593,10 @@ export function generateFieldScatter(
             exactElev,
             zM,
             ScatterKind.ConiferTree,
-            7.0 + rng.nextFloat() * 9.0,
-            28 * vJitter,
-            78 * vJitter,
-            46 * vJitter,
+            (isCloseup ? 5.5 : 7.0) + rng.nextFloat() * 8.0,
+            22 * vJitter,
+            60 * vJitter,
+            34 * vJitter,
           );
         } else {
           const lush = biome === BiomeId.TropicalRainforest ? 1.1 : 1.0;
@@ -550,10 +605,10 @@ export function generateFieldScatter(
             exactElev,
             zM,
             ScatterKind.BroadleafTree,
-            6.5 + rng.nextFloat() * 8.5,
-            52 * vJitter * lush,
-            118 * vJitter * lush,
-            44 * vJitter,
+            (isCloseup ? 5.0 : 6.5) + rng.nextFloat() * 7.5,
+            46 * vJitter * lush,
+            102 * vJitter * lush,
+            38 * vJitter,
           );
         }
         continue;
@@ -561,11 +616,12 @@ export function generateFieldScatter(
 
       // Shrubs & grass tufts clustered in sheltered meadows, forest margins, and subalpine hollows
       const openVeg =
-        (wGrs * 0.68 + wFor * 0.24 + wAll * 0.36) *
+        (wGrs * 0.68 + wFor * 0.28 + wAll * 0.38) *
         (0.25 + 0.90 * groveCluster) *
-        smoothstep(-4.0, 1.5, temp);
-      if (openVeg > 0.16 && roll < openVeg * 0.72) {
-        const isShrub = rng.nextFloat() < (temp < 3.0 ? 0.45 : 0.34);
+        smoothstep(-4.0, 1.5, temp) *
+        (isCloseup ? 1.25 : 1.0);
+      if (openVeg > 0.14 && roll < openVeg * 0.74) {
+        const isShrub = rng.nextFloat() < (temp < 3.0 || asp < -0.1 ? 0.46 : 0.34);
         const vJitter = 0.85 + rng.nextFloat() * 0.28;
         if (isShrub) {
           pushItem(
@@ -573,21 +629,22 @@ export function generateFieldScatter(
             exactElev,
             zM,
             ScatterKind.Shrub,
-            1.6 + rng.nextFloat() * 2.2,
-            76 * vJitter,
-            106 * vJitter,
-            48 * vJitter,
+            (isCloseup ? 0.9 : 1.6) + rng.nextFloat() * (isCloseup ? 1.4 : 2.2),
+            56 * vJitter,
+            82 * vJitter,
+            36 * vJitter,
           );
         } else {
+          const dryTint = clamp01((asp + 0.2) * 0.7);
           pushItem(
             xM,
             exactElev,
             zM,
             ScatterKind.GrassTuft,
-            0.7 + rng.nextFloat() * 1.0,
-            132 * vJitter,
-            152 * vJitter,
-            62 * vJitter,
+            (isCloseup ? 0.42 : 0.7) + rng.nextFloat() * (isCloseup ? 0.65 : 1.0),
+            (118 + 38 * dryTint) * vJitter,
+            (132 - 6 * dryTint) * vJitter,
+            (58 - 8 * dryTint) * vJitter,
           );
         }
       }

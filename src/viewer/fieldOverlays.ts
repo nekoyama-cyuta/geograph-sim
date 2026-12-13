@@ -151,9 +151,9 @@ export function computeFieldOverlayColors(
     } else if (mode === 'cover') {
       rgb = COVER_PALETTE[state.surfaceCover[i]] ?? [0.5, 0.5, 0.5];
     } else {
-      // 'normal': Biome + rock albedo base passed into GPU multi-layer PBR shader
+      // 'normal': Realistic earthy mountain/forest albedo passed into GPU multi-layer PBR shader
       const rockBase = rockRgb.get(state.rockType[i]) ?? [0.48, 0.46, 0.44];
-      const biomeBase = biomeRgb.get(state.biomeId[i]) ?? [0.34, 0.52, 0.26];
+      const biomeBase = biomeRgb.get(state.biomeId[i]) ?? [0.34, 0.46, 0.24];
       const sOff = i * 8;
       const wBed = state.splatWeights[sOff + SurfaceCoverId.Bedrock] / 255;
       const wTal = state.splatWeights[sOff + SurfaceCoverId.Talus] / 255;
@@ -164,14 +164,27 @@ export function computeFieldOverlayColors(
       const wSnw = state.splatWeights[sOff + SurfaceCoverId.SnowIce] / 255;
       const wWat = state.splatWeights[sOff + SurfaceCoverId.Water] / 255;
 
-      const grsCol = lerpRgb([0.48, 0.60, 0.28], biomeBase, 0.55);
-      const forCol = lerpRgb([0.18, 0.36, 0.18], biomeBase, 0.45);
+      // Dry sunlit slopes bleach toward natural ochre/tan; shaded moist ravines deepen into dark conifer forest
+      const asp = state.solarAspect[i];
+      const moist = state.soilMoisture[i];
+      const drySun = Math.max(0, Math.min(1, (asp * 0.55 + 0.35) * (1 - moist * 0.72)));
+      const shadeRich = Math.max(0, Math.min(1, -asp * 0.55 + moist * 0.45));
+
+      const freshGrass = lerpRgb([0.42, 0.50, 0.25], biomeBase, 0.48);
+      const dryGrass: [number, number, number] = [0.60, 0.52, 0.36];
+      const grsCol = lerpRgb(freshGrass, dryGrass, drySun * 0.78);
+
+      const darkForest: [number, number, number] = [0.12, 0.24, 0.13];
+      const baseForest = lerpRgb([0.16, 0.32, 0.16], biomeBase, 0.35);
+      const forCol = lerpRgb(baseForest, darkForest, shadeRich * 0.65);
+
+      const talusCol = lerpRgb(rockBase, [0.58, 0.52, 0.44], 0.35);
       const watCol = lerpRgb([0.16, 0.48, 0.62], [0.05, 0.18, 0.36], Math.min(1, state.waterDepthMeters[i] / 8));
 
       rgb = [
-        rockBase[0] * (wBed + wTal * 0.9) + 0.72 * wGrv + 0.30 * wAll + grsCol[0] * wGrs + forCol[0] * wFor + 0.94 * wSnw + watCol[0] * wWat,
-        rockBase[1] * (wBed + wTal * 0.88) + 0.65 * wGrv + 0.40 * wAll + grsCol[1] * wGrs + forCol[1] * wFor + 0.96 * wSnw + watCol[1] * wWat,
-        rockBase[2] * (wBed + wTal * 0.84) + 0.49 * wGrv + 0.24 * wAll + grsCol[2] * wGrs + forCol[2] * wFor + 0.99 * wSnw + watCol[2] * wWat,
+        rockBase[0] * wBed + talusCol[0] * wTal + 0.68 * wGrv + 0.32 * wAll + grsCol[0] * wGrs + forCol[0] * wFor + 0.94 * wSnw + watCol[0] * wWat,
+        rockBase[1] * wBed + talusCol[1] * wTal + 0.61 * wGrv + 0.38 * wAll + grsCol[1] * wGrs + forCol[1] * wFor + 0.96 * wSnw + watCol[1] * wWat,
+        rockBase[2] * wBed + talusCol[2] * wTal + 0.46 * wGrv + 0.24 * wAll + grsCol[2] * wGrs + forCol[2] * wFor + 0.99 * wSnw + watCol[2] * wWat,
       ];
     }
 

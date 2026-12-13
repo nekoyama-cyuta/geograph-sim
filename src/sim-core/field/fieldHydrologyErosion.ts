@@ -145,7 +145,8 @@ function runFieldPriorityFloodAndFlow(
     heap.push(lowestElev, lowestIdx);
   }
 
-  const EPS = 0.006;
+  const cellSizeM = Math.max(0.05, work.cellSizeKm * 1000);
+  const EPS = Math.min(0.006, cellSizeM * 0.003);
   const meanderNoise = createSphericalNoise(`${work.seed}:l3-flat-meander`);
   const fMeander = 28000 * Math.max(0.25, work.radiusKm / 6371);
   const { nx, ny, nz } = work;
@@ -332,7 +333,7 @@ export function applyFieldMicroErosion(
 ): void {
   const N = work.paddedSize;
   const cellCount = work.cellCount;
-  const cellSizeM = Math.max(0.5, work.cellSizeKm * 1000);
+  const cellSizeM = Math.max(0.05, work.cellSizeKm * 1000);
   const { bedrockMeters, sedimentMeters, hardness, rockType, precipMmYr } = work;
   if (N < 6) return;
 
@@ -347,13 +348,13 @@ export function applyFieldMicroErosion(
     const inertia = 0.20;
     const oneMinusInertia = 1 - inertia;
     const capacityFactor = 1.65;
-    const minSlopeM = 0.035;
+    const minSlopeM = Math.min(0.035, cellSizeM * 0.018);
     const depositSpeed = 0.30;
     const erodeSpeed = 0.105 * Math.max(0.25, profile.erosion.streamPowerK / 0.018);
     const evaporateFactor = 1 - 0.025;
-    // Longer L3 droplet runs carve crisp downhill rills, chutes & micro-gullies across 1km hillsides
+    // Longer droplet runs carve crisp downhill rills, chutes & micro-gullies
     const maxLifetime = Math.min(68, Math.max(30, Math.floor(N * 0.105)));
-    const maxErodePerStep = 1.1;
+    const maxErodePerStep = Math.min(1.1, Math.max(0.12, cellSizeM * 0.55));
     const minCoord = 1.5;
     const spanCoord = N - 2.5 - minCoord;
 
@@ -488,7 +489,82 @@ export function applyFieldMicroErosion(
     }
   }
 
-  // 2. One pass of rock-repose-angle thermal talus creep (builds realistic scree fans under meter-scale ledges)
+  // 1b. Coupled D8 Stream-Power ravine & spur dissection (carves 100-250m branching V-gullies
+  //     and deposits flat valley-bottom alluvium, closing the smooth-ramp gap vs real mountains)
+  const spK = Math.max(0.25, profile.erosion.streamPowerK / 0.018);
+  if (spK > 0.05 && N >= 16) {
+    const hydroPass = runFieldPriorityFloodAndFlow(work, false);
+    const { topoOrder, topoCount, receiver } = hydroPass;
+    const maxInciseM = Math.min(13.5, Math.max(0.6, work.spanKm * 13.5));
+    const maxDepM = Math.min(2.4, Math.max(0.15, work.spanKm * 2.4));
+    const spScale = 0.26 * spK * Math.min(1.0, Math.pow(work.spanKm, 0.65));
+    const dBedSp = new Float32Array(cellCount);
+    const dSedSp = new Float32Array(cellCount);
+
+    for (let k = 0; k < topoCount; k++) {
+      const u = topoOrder[k];
+      const rec = receiver[u];
+      if (rec < 0 || work.inheritedIsLake[u] === 1) continue;
+      const hu = elev[u];
+      const hr = elev[rec];
+      if (hu <= 0.25 || hr <= 0.05) continue;
+
+      const ur = (u / N) | 0;
+      const uc = u - ur * N;
+      const rr = (rec / N) | 0;
+      const rc = rec - rr * N;
+      const distM = ur !== rr && uc !== rc ? cellSizeM * Math.SQRT2 : cellSizeM;
+      const drop = hu - hr;
+      const slopeTan = drop / distM;
+      const qEff = work.flowAccum[u] * 1e6; // effective discharge proxy (areaM2 * rainM)
+
+      if (slopeTan > 0.065 && qEff > 18) {
+        const hard = clamp(hardness[u] || 0.5, 0.1, 1.0);
+        const erodibility = Math.pow(1.18 - hard, 1.35);
+        // Sub-linear area exponent carves dense mid-slope branching gullies without over-deepening main stems
+        const qTerm = Math.pow(Math.min(qEff, 250000), 0.36);
+        const rawIncise = spScale * erodibility * qTerm * Math.pow(slopeTan, 1.05);
+        const availFloor = Math.max(0, hu - 0.14);
+        const incise = Math.min(maxInciseM, availFloor, drop * 0.68, rawIncise);
+
+        if (incise > 0.01) {
+          // Carve thalweg + gentle 4-neighbor V-bank bevel (avoids 1px slits)
+          const centerCut = incise * 0.64;
+          const bankCut = incise * 0.09;
+          dBedSp[u] -= centerCut;
+          if (ur > 1 && ur < N - 2 && uc > 1 && uc < N - 2) {
+            const n0 = u - N, n1 = u + N, n2 = u - 1, n3 = u + 1;
+            if (elev[n0] > hu - 0.5 && elev[n0] > 0.25) dBedSp[n0] -= Math.min(bankCut, Math.max(0, elev[n0] - 0.14));
+            if (elev[n1] > hu - 0.5 && elev[n1] > 0.25) dBedSp[n1] -= Math.min(bankCut, Math.max(0, elev[n1] - 0.14));
+            if (elev[n2] > hu - 0.5 && elev[n2] > 0.25) dBedSp[n2] -= Math.min(bankCut, Math.max(0, elev[n2] - 0.14));
+            if (elev[n3] > hu - 0.5 && elev[n3] > 0.25) dBedSp[n3] -= Math.min(bankCut, Math.max(0, elev[n3] - 0.14));
+          }
+        }
+      } else if (slopeTan >= 0 && slopeTan < 0.048 && qEff > 350 && work.riverCorridorMask[u] < 0.4) {
+        // Gentle alluvial valley-floor aggradation where steep ravines meet flat valley bottoms
+        const flatT = 1 - slopeTan / 0.048;
+        const dep = Math.min(maxDepM, flatT * Math.log10(1 + qEff / 350) * 0.32 * work.spanKm);
+        dSedSp[u] += dep;
+      }
+    }
+
+    for (let i = 0; i < cellCount; i++) {
+      const cut = -dBedSp[i];
+      if (cut > 0) {
+        const curElev = bedrockMeters[i] + sedimentMeters[i];
+        const safeCut = Math.min(cut, Math.max(0, curElev - 0.14));
+        const fromSed = Math.min(sedimentMeters[i], safeCut);
+        sedimentMeters[i] -= fromSed;
+        bedrockMeters[i] -= safeCut - fromSed;
+      }
+      if (dSedSp[i] > 0) {
+        sedimentMeters[i] += dSedSp[i];
+      }
+      elev[i] = bedrockMeters[i] + sedimentMeters[i];
+    }
+  }
+
+  // 2. Two passes of rock-repose-angle thermal talus creep (widens carved gullies into realistic V-valleys & scree aprons)
   const diffBase = Math.max(0, Math.min(0.45, profile.erosion.thermalDiffusion));
   if (diffBase > 1e-4) {
     const reposeTanByRock = new Float32Array(8).fill(0.95);
@@ -497,58 +573,63 @@ export function applyFieldMicroErosion(
     }
     const dSed = new Float32Array(cellCount);
     const dBed = new Float32Array(cellCount);
-    const rate = diffBase * 0.45;
+    const rate = diffBase * 0.42;
 
-    for (let r = 1; r < N - 1; r++) {
-      const rowOff = r * N;
-      for (let c = 1; c < N - 1; c++) {
-        const idx = rowOff + c;
-        const h = elev[idx];
-        if (h <= 0.15) continue;
-        const talusH = reposeTanByRock[rockType[idx]] * cellSizeM;
+    for (let pass = 0; pass < 2; pass++) {
+      dSed.fill(0);
+      dBed.fill(0);
+      for (let r = 1; r < N - 1; r++) {
+        const rowOff = r * N;
+        for (let c = 1; c < N - 1; c++) {
+          const idx = rowOff + c;
+          const h = elev[idx];
+          if (h <= 0.15) continue;
+          const talusH = reposeTanByRock[rockType[idx]] * cellSizeM;
 
-        const n0 = idx - N, n1 = idx + N, n2 = idx - 1, n3 = idx + 1;
-        const e0 = Math.max(0, h - elev[n0] - talusH);
-        const e1 = Math.max(0, h - elev[n1] - talusH);
-        const e2 = Math.max(0, h - elev[n2] - talusH);
-        const e3 = Math.max(0, h - elev[n3] - talusH);
-        const sumEx = e0 + e1 + e2 + e3;
-        if (sumEx > 0) {
-          const maxEx = Math.max(e0, e1, e2, e3);
-          // Clamp talus removal so inland cells > 0.15m never drop below 0.12m sea-level floor (I3)
-          const availLand = Math.max(0, h - 0.12);
-          const moveTotal = Math.min(availLand, Math.min(maxEx * 0.45, sumEx * 0.25) * rate);
-          if (moveTotal <= 0) continue;
-          const curSed = sedimentMeters[idx];
-          const fromSed = Math.min(curSed, moveTotal);
-          dSed[idx] -= fromSed;
-          dBed[idx] -= moveTotal - fromSed;
-          const invSum = moveTotal / sumEx;
-          if (e0 > 0) dSed[n0] += e0 * invSum;
-          if (e1 > 0) dSed[n1] += e1 * invSum;
-          if (e2 > 0) dSed[n2] += e2 * invSum;
-          if (e3 > 0) dSed[n3] += e3 * invSum;
-        } else if (precipMmYr[idx] > 480 && hardness[idx] < 0.72) {
-          // Humid hillslope soil creep: smoothly rounds soil-covered micro-slopes while keeping gullies crisp
-          const avgNb = (elev[n0] + elev[n1] + elev[n2] + elev[n3]) * 0.25;
-          const lap = avgNb - h;
-          const creepK = Math.min(0.16, ((precipMmYr[idx] - 480) / 1400) * 0.16);
-          const dc = lap * creepK;
-          if (dc > 0) {
-            dSed[idx] += dc;
-          } else {
-            const rem = Math.min(Math.max(0, h - 0.12), -dc);
-            const fromSed = Math.min(sedimentMeters[idx], rem);
+          const n0 = idx - N, n1 = idx + N, n2 = idx - 1, n3 = idx + 1;
+          const e0 = Math.max(0, h - elev[n0] - talusH);
+          const e1 = Math.max(0, h - elev[n1] - talusH);
+          const e2 = Math.max(0, h - elev[n2] - talusH);
+          const e3 = Math.max(0, h - elev[n3] - talusH);
+          const sumEx = e0 + e1 + e2 + e3;
+          if (sumEx > 0) {
+            const maxEx = Math.max(e0, e1, e2, e3);
+            // Clamp talus removal so inland cells > 0.15m never drop below 0.12m sea-level floor (I3)
+            const availLand = Math.max(0, h - 0.12);
+            const moveTotal = Math.min(availLand, Math.min(maxEx * 0.45, sumEx * 0.25) * rate);
+            if (moveTotal <= 0) continue;
+            const curSed = sedimentMeters[idx];
+            const fromSed = Math.min(curSed, moveTotal);
             dSed[idx] -= fromSed;
-            dBed[idx] -= (rem - fromSed) * 0.5;
+            dBed[idx] -= moveTotal - fromSed;
+            const invSum = moveTotal / sumEx;
+            if (e0 > 0) dSed[n0] += e0 * invSum;
+            if (e1 > 0) dSed[n1] += e1 * invSum;
+            if (e2 > 0) dSed[n2] += e2 * invSum;
+            if (e3 > 0) dSed[n3] += e3 * invSum;
+          } else if (precipMmYr[idx] > 480 && hardness[idx] < 0.72) {
+            // Humid hillslope soil creep: smoothly rounds soil-covered micro-slopes while keeping gullies crisp
+            const avgNb = (elev[n0] + elev[n1] + elev[n2] + elev[n3]) * 0.25;
+            const lap = avgNb - h;
+            const creepK = Math.min(0.14, ((precipMmYr[idx] - 480) / 1400) * 0.14);
+            const dc = lap * creepK;
+            if (dc > 0) {
+              dSed[idx] += dc;
+            } else {
+              const rem = Math.min(Math.max(0, h - 0.12), -dc);
+              const fromSed = Math.min(sedimentMeters[idx], rem);
+              dSed[idx] -= fromSed;
+              dBed[idx] -= (rem - fromSed) * 0.5;
+            }
           }
         }
       }
-    }
 
-    for (let i = 0; i < cellCount; i++) {
-      bedrockMeters[i] += dBed[i];
-      sedimentMeters[i] = Math.max(0, sedimentMeters[i] + dSed[i]);
+      for (let i = 0; i < cellCount; i++) {
+        bedrockMeters[i] += dBed[i];
+        sedimentMeters[i] = Math.max(0, sedimentMeters[i] + dSed[i]);
+        elev[i] = bedrockMeters[i] + sedimentMeters[i];
+      }
     }
   }
 }
@@ -559,7 +640,7 @@ export function computeFieldHydrologyAndRapids(
 ): FieldHydrologyResult {
   const N = work.paddedSize;
   const cellCount = work.cellCount;
-  const cellSizeM = Math.max(0.5, work.cellSizeKm * 1000);
+  const cellSizeM = Math.max(0.05, work.cellSizeKm * 1000);
 
   const hydro = runFieldPriorityFloodAndFlow(work, true);
   const { topoOrder, topoCount, receiver } = hydro;
@@ -569,13 +650,21 @@ export function computeFieldHydrologyAndRapids(
     rawElev[i] = work.bedrockMeters[i] + work.sedimentMeters[i];
   }
 
-  // Monotonically non-increasing river reference surface respecting lake spill rims (Review Focus #2)
+  // Monotonically non-increasing river reference surface respecting lake spill rims AND inherited parent river water surfaces
   const riverRefSurf = new Float32Array(cellCount);
   for (let i = 0; i < cellCount; i++) {
-    riverRefSurf[i] =
-      work.isLake[i] === 1
-        ? Math.max(0.15, work.waterSurfaceMeters[i])
-        : Math.max(0.15, rawElev[i]);
+    if (work.isLake[i] === 1) {
+      riverRefSurf[i] = Math.max(0.15, work.waterSurfaceMeters[i]);
+    } else if (
+      work.inheritedIsLake[i] === 0 &&
+      work.inheritedWaterDepth[i] > 0.25 &&
+      work.inheritedWaterSurf[i] > rawElev[i] + 0.05
+    ) {
+      // Keep D8 river centerline water surface flush with inherited broad river surface (prevents vertical water walls on L4!)
+      riverRefSurf[i] = Math.max(0.15, work.inheritedWaterSurf[i]);
+    } else {
+      riverRefSurf[i] = Math.max(0.15, rawElev[i]);
+    }
   }
   for (let k = 0; k < topoCount; k++) {
     const u = topoOrder[k];
@@ -693,11 +782,17 @@ export function computeFieldHydrologyAndRapids(
 
     const dChan = bestDepth[i];
     if (dChan > 0) {
-      const surf = bestSurf[i];
+      const hasInhRiver =
+        work.inheritedIsLake[i] === 0 &&
+        work.inheritedWaterDepth[i] > 0.25 &&
+        work.inheritedWaterSurf[i] > raw + 0.05;
+      const surf = hasInhRiver ? Math.max(bestSurf[i], work.inheritedWaterSurf[i]) : bestSurf[i];
       // Enforce strictly positive sea-level floor for inland rivers & protect lake spill rims (I2, Review Focus #2)
       const rimFloor = lakeRimMinElev[i] > 0 ? lakeRimMinElev[i] - 0.1 : 0;
       const minInlandBed = Math.max(raw > 0.3 ? 0.12 : 0.03, rimFloor);
-      const targetBed = Math.max(minInlandBed, surf - dChan, raw - Math.min(12, dChan * 1.4 + 4));
+      const targetBed = hasInhRiver
+        ? Math.max(minInlandBed, raw - Math.min(1.5, dChan * 0.25))
+        : Math.max(minInlandBed, surf - dChan, raw - Math.min(12, dChan * 1.4 + 4));
       const carve = raw - targetBed;
       if (carve > 0) {
         const sedRemove = Math.min(work.sedimentMeters[i], carve);
@@ -744,10 +839,11 @@ export function computeFieldHydrologyAndRapids(
     }
   }
 
-  // Smooth river waterSurfaceMeters across connected non-lake wet cells (3 passes) to eliminate
-  // vertical step curtains where carved D8 channels meet inherited L2 river water surfaces (I4)
+  // Smooth river waterSurfaceMeters across connected non-lake wet cells to eliminate
+  // vertical step curtains where carved D8 channels meet inherited parent river water surfaces
   const tmpSurf = new Float32Array(cellCount);
-  for (let pass = 0; pass < 3; pass++) {
+  const smoothPasses = work.spanKm < 0.3 ? 10 : 4;
+  for (let pass = 0; pass < smoothPasses; pass++) {
     tmpSurf.set(work.waterSurfaceMeters);
     for (let r = 1; r < N - 1; r++) {
       const rowOff = r * N;
@@ -812,8 +908,8 @@ export function computeFieldHydrologyAndRapids(
     }
   }
 
-  // Propagate shoreline/riverbank damp capillary wetnessMask (up to 4 cells ~8m horizontally, < 1.2m vertical rise)
-  const wetRadius = 4;
+  // Propagate shoreline/riverbank damp capillary wetnessMask (~3-8m horizontally, < 1.6m vertical rise)
+  const wetRadius = Math.max(4, Math.min(12, Math.round(3.5 / cellSizeM)));
   for (let r = 0; r < N; r++) {
     const rowOff = r * N;
     for (let c = 0; c < N; c++) {

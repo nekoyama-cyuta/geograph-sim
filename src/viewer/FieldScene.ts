@@ -17,6 +17,7 @@ interface PbrUniforms {
   uSplat1: { value: THREE.DataTexture | null };
   uFieldMeta: { value: THREE.DataTexture | null };
   uUsePbrSplat: { value: number };
+  uHalfSpanMeters: { value: number };
 }
 
 export class FieldScene {
@@ -33,6 +34,8 @@ export class FieldScene {
   private waterMesh: THREE.Mesh | null = null;
   private vegPoints: THREE.Points | null = null;
   private rockInstanced: THREE.InstancedMesh | null = null;
+  private footprintLine: THREE.LineLoop | null = null;
+  private footprintSpec: { centerCol: number; centerRow: number; spanKm: number } | null = null;
 
   private splatTex0: THREE.DataTexture | null = null;
   private splatTex1: THREE.DataTexture | null = null;
@@ -42,6 +45,7 @@ export class FieldScene {
     uSplat1: { value: null },
     uFieldMeta: { value: null },
     uUsePbrSplat: { value: 1.0 },
+    uHalfSpanMeters: { value: 500.0 },
   };
 
   private currentState: FieldGridState | null = null;
@@ -175,10 +179,76 @@ export class FieldScene {
       this.rebuildSkirt();
       this.rebuildWaterSurface();
       this.rebuildScatterMeshes();
+      if (this.footprintSpec) {
+        this.rebuildFootprintLine();
+      }
       if (this.cameraMode === 'walk') {
         this.syncWalkCamera();
       }
     }
+  }
+
+  setSelectionFootprint(centerCol: number, centerRow: number, spanKm: number): void {
+    this.footprintSpec = { centerCol, centerRow, spanKm };
+    this.rebuildFootprintLine();
+  }
+
+  clearSelectionFootprint(): void {
+    this.footprintSpec = null;
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+  }
+
+  private rebuildFootprintLine(): void {
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+    if (!this.currentState || !this.footprintSpec) return;
+
+    const state = this.currentState;
+    const { centerCol, centerRow, spanKm } = this.footprintSpec;
+    const W = state.width;
+    const H = state.height;
+    const halfSpanCells = (spanKm / Math.max(1e-6, state.cellSizeKm)) * 0.5;
+    const cMin = Math.max(0, centerCol - halfSpanCells);
+    const cMax = Math.min(W - 1, centerCol + halfSpanCells);
+    const rMin = Math.max(0, centerRow - halfSpanCells);
+    const rMax = Math.min(H - 1, centerRow + halfSpanCells);
+
+    const scale = this.getHeightScale();
+    const half = WORLD_SPAN * 0.5;
+    const liftY = 0.008;
+    const pts: number[] = [];
+
+    const pushSample = (cf: number, rf: number) => {
+      const ci = Math.max(0, Math.min(W - 1, Math.round(cf)));
+      const ri = Math.max(0, Math.min(H - 1, Math.round(rf)));
+      const idx = ri * W + ci;
+      const elev = Math.max(state.bedrockMeters[idx] + state.sedimentMeters[idx], state.waterSurfaceMeters[idx]);
+      const wx = (cf / (W - 1)) * WORLD_SPAN - half;
+      const wz = (rf / (H - 1)) * WORLD_SPAN - half;
+      pts.push(wx, elev * scale + liftY, wz);
+    };
+
+    const segs = 24;
+    for (let i = 0; i < segs; i++) pushSample(cMin + ((cMax - cMin) * i) / segs, rMin);
+    for (let i = 0; i < segs; i++) pushSample(cMax, rMin + ((rMax - rMin) * i) / segs);
+    for (let i = 0; i < segs; i++) pushSample(cMax - ((cMax - cMin) * i) / segs, rMax);
+    for (let i = 0; i < segs; i++) pushSample(cMin, rMax - ((rMax - rMin) * i) / segs);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const mat = new THREE.LineBasicMaterial({ color: '#38bdf8', linewidth: 2, depthTest: true });
+    this.footprintLine = new THREE.LineLoop(geo, mat);
+    this.footprintLine.renderOrder = 4;
+    this.scene.add(this.footprintLine);
   }
 
   getCameraMode(): FieldCameraMode {
@@ -316,6 +386,7 @@ export class FieldScene {
 
   clear(): void {
     this.currentState = null;
+    this.clearSelectionFootprint();
     this.disposeMesh(this.terrainMesh);
     this.terrainMesh = null;
     this.terrainMat = null;
@@ -419,6 +490,7 @@ export class FieldScene {
       shader.uniforms.uSplat1 = uniformsRef.uSplat1;
       shader.uniforms.uFieldMeta = uniformsRef.uFieldMeta;
       shader.uniforms.uUsePbrSplat = uniformsRef.uUsePbrSplat;
+      shader.uniforms.uHalfSpanMeters = uniformsRef.uHalfSpanMeters;
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -444,6 +516,7 @@ export class FieldScene {
           uniform sampler2D uSplat1;
           uniform sampler2D uFieldMeta;
           uniform float uUsePbrSplat;
+          uniform float uHalfSpanMeters;
           varying vec2 vFieldUv;
           varying vec3 vWorldPosPbr;
           varying vec3 vWorldNormPbr;
@@ -476,10 +549,11 @@ export class FieldScene {
             float wetness = meta.g;
             float aspect = meta.a * 2.0 - 1.0;
 
-            // World-space meters approximation (2.0 world units = 1000m -> * 500.0)
-            vec3 mp = vWorldPosPbr * 500.0;
+            // World-space meters derived dynamically from tile physical span (L3=500m, L4=64m)
+            vec3 mp = vWorldPosPbr * uHalfSpanMeters;
             vec3 wn = abs(normalize(vWorldNormPbr));
             float steep = 1.0 - clamp(wn.y, 0.0, 1.0);
+            float closeupBoost = 1.0 - smoothstep(64.0, 220.0, uHalfSpanMeters);
 
             // Triplanar cliff rock fractures & faint bedding (strictly gated to steep cliff faces >38 deg, zero contour stripes on hills!)
             float rockXZ = tsNoise2(mp.xz * 0.45) * 0.6 + tsNoise2(mp.xz * 1.9) * 0.4;
@@ -491,9 +565,9 @@ export class FieldScene {
             float irregularBed = tsNoise2(vec2(mp.y * 0.18 + strata * 2.4 + triRock * 1.2, (mp.x + mp.z) * 0.04));
             float bedBands = mix(1.0, 0.80 + 0.38 * irregularBed, cliffOnly);
 
-            // High-frequency gravel, soil, grass, and forest floor micro-textures (3 octaves down to ~15 cm!)
+            // High-frequency gravel, soil, grass, and forest floor micro-textures (plus cm-scale pebble grain on L4!)
             float fineGrain = tsNoise2(mp.xz * 2.8);
-            float microGrain = tsNoise2(mp.xz * 8.5);
+            float microGrain = mix(tsNoise2(mp.xz * 8.5), tsNoise2(mp.xz * 8.5) * 0.55 + tsNoise2(mp.xz * 24.0) * 0.45, closeupBoost);
             float medPatch = tsNoise2(mp.xz * 0.36);
             float tuftGrain = tsNoise2(mp.xz * 1.55) * 0.45 + fineGrain * 0.35 + microGrain * 0.20;
 
@@ -521,11 +595,13 @@ export class FieldScene {
           if (uUsePbrSplat > 0.5) {
             vec4 s0n = texture2D(uSplat0, vFieldUv);
             vec4 s1n = texture2D(uSplat1, vFieldUv);
-            vec2 mpxz = vWorldPosPbr.xz * 500.0;
-            float nC = tsNoise2(mpxz * 3.2) * 0.6 + tsNoise2(mpxz * 9.0) * 0.4;
-            float nX = tsNoise2((mpxz + vec2(0.18, 0.0)) * 3.2) * 0.6 + tsNoise2((mpxz + vec2(0.18, 0.0)) * 9.0) * 0.4;
-            float nZ = tsNoise2((mpxz + vec2(0.0, 0.18)) * 3.2) * 0.6 + tsNoise2((mpxz + vec2(0.0, 0.18)) * 9.0) * 0.4;
-            float bumpAmp = (s0n.r * 0.34 + s0n.g * 0.30 + s0n.b * 0.20 + s0n.a * 0.16 + s1n.r * 0.22 + s1n.g * 0.24) * (1.0 - s1n.a);
+            vec2 mpxz = vWorldPosPbr.xz * uHalfSpanMeters;
+            float epsM = mix(0.06, 0.18, smoothstep(64.0, 220.0, uHalfSpanMeters));
+            float fHi = mix(20.0, 9.0, smoothstep(64.0, 220.0, uHalfSpanMeters));
+            float nC = tsNoise2(mpxz * 3.2) * 0.55 + tsNoise2(mpxz * fHi) * 0.45;
+            float nX = tsNoise2((mpxz + vec2(epsM, 0.0)) * 3.2) * 0.55 + tsNoise2((mpxz + vec2(epsM, 0.0)) * fHi) * 0.45;
+            float nZ = tsNoise2((mpxz + vec2(0.0, epsM)) * 3.2) * 0.55 + tsNoise2((mpxz + vec2(0.0, epsM)) * fHi) * 0.45;
+            float bumpAmp = (s0n.r * 0.36 + s0n.g * 0.32 + s0n.b * 0.22 + s0n.a * 0.18 + s1n.r * 0.24 + s1n.g * 0.26) * (1.0 - s1n.a);
             vec3 bumpDelta = vec3((nC - nX) * bumpAmp, 0.0, (nC - nZ) * bumpAmp);
             normal = normalize(normal + (viewMatrix * vec4(bumpDelta, 0.0)).xyz);
           }`,
@@ -542,7 +618,7 @@ export class FieldScene {
           }`,
         );
     };
-    mat.customProgramCacheKey = () => 'terrasim-l3-pbr-splat-v1';
+    mat.customProgramCacheKey = () => 'terrasim-l3-pbr-splat-v2';
     return mat;
   }
 
@@ -550,6 +626,10 @@ export class FieldScene {
     this.currentState = state;
     const W = state.width;
     const H = state.height;
+
+    this.pbrUniforms.uHalfSpanMeters.value = state.spanKm * 500.0;
+    this.camera.near = state.spanKm < 0.3 ? 0.002 : 0.0004;
+    this.camera.updateProjectionMatrix();
 
     this.buildPbrTextures(state);
 
@@ -813,7 +893,7 @@ export class FieldScene {
 
       const vMat = new THREE.ShaderMaterial({
         uniforms: {
-          uPixelScale: { value: 520.0 },
+          uPixelScale: { value: state.spanKm < 0.3 ? 140.0 : 520.0 },
         },
         vertexShader: `
           attribute float aSize;
@@ -825,7 +905,7 @@ export class FieldScene {
             vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
             gl_Position = projectionMatrix * mvPosition;
             float dist = max(0.02, -mvPosition.z);
-            gl_PointSize = clamp((aSize * uPixelScale) / dist, 2.2, 26.0);
+            gl_PointSize = clamp((aSize * uPixelScale) / dist, 2.0, 22.0);
           }
         `,
         fragmentShader: `
@@ -1045,7 +1125,8 @@ export class FieldScene {
   private updateWalkMovement(dtSec: number): void {
     if (!this.currentState || this.walkKeys.size === 0) return;
     const horizScale = WORLD_SPAN / (this.currentState.spanKm * 1000);
-    const speedMs = this.walkKeys.has('shift') ? 22.0 : 6.0;
+    const isCloseup = this.currentState.spanKm < 0.3;
+    const speedMs = this.walkKeys.has('shift') ? (isCloseup ? 12.0 : 22.0) : (isCloseup ? 4.5 : 6.0);
     const stepWorld = speedMs * dtSec * horizScale;
 
     let fwd = 0;

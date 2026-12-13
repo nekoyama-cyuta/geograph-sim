@@ -11,6 +11,7 @@ import type {
 import type {
   WorkerResponseMessage,
   WorkerRunBasinRequest,
+  WorkerRunCloseupRequest,
   WorkerRunFieldRequest,
   WorkerRunRegionRequest,
   WorkerRunRequest,
@@ -65,6 +66,13 @@ export interface SimWorkerClient {
     erosionOverrides?: Partial<ErosionConfig>;
     fieldRequest: FieldRequest;
   }): Promise<WorkerFieldResult>;
+  runCloseup(args: {
+    field: FieldGridState;
+    worldviewId: string;
+    physicsOverrides?: Partial<PlanetPhysicsConfig>;
+    erosionOverrides?: Partial<ErosionConfig>;
+    closeupRequest: FieldRequest;
+  }): Promise<WorkerFieldResult>;
   cancel(): void;
   onProgress(cb: (progress: PipelineProgress) => void): () => void;
   dispose(): void;
@@ -103,7 +111,7 @@ export function createSimWorkerClient(): SimWorkerClient {
         pendingResolve = null;
         pendingReject = null;
         resolve?.({ state: msg.state, elapsedMs: msg.elapsedMs });
-      } else if (msg.type === 'fieldComplete') {
+      } else if (msg.type === 'fieldComplete' || msg.type === 'closeupComplete') {
         const resolve = pendingResolve;
         pendingResolve = null;
         pendingReject = null;
@@ -260,6 +268,32 @@ export function createSimWorkerClient(): SimWorkerClient {
           physicsOverrides: args.physicsOverrides,
           erosionOverrides: args.erosionOverrides,
           fieldRequest: args.fieldRequest,
+        };
+        worker!.postMessage(req);
+      });
+    },
+
+    runCloseup(args) {
+      if (pendingReject) {
+        resetWorker();
+      }
+      if (!worker) {
+        worker = spawnWorker();
+      }
+      const reqId = nextRequestId++;
+      currentRequestId = reqId;
+
+      return new Promise<WorkerFieldResult>((resolve, reject) => {
+        pendingResolve = resolve as (res: unknown) => void;
+        pendingReject = reject;
+        const req: WorkerRunCloseupRequest = {
+          type: 'runCloseup',
+          requestId: reqId,
+          field: args.field,
+          worldviewId: args.worldviewId,
+          physicsOverrides: args.physicsOverrides,
+          erosionOverrides: args.erosionOverrides,
+          closeupRequest: args.closeupRequest,
         };
         worker!.postMessage(req);
       });

@@ -237,4 +237,39 @@ describe('SimWorkerClient race and cancellation safety (Review Focus #2)', () =>
     expect(res.elapsedMs).toBe(222);
     client.dispose();
   });
+
+  it('supports runCloseup with requestId gating and cancels stale closeup jobs cleanly', async () => {
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    const client = createSimWorkerClient();
+    const fieldReq: FieldRequest = {
+      centerCol: 32, centerRow: 32, spanKm: 1.0, resolution: 64, haloCells: 8, seed: 'c-1',
+    };
+    const field = createEmptyFieldState(fieldReq, 0.3, 0.4);
+    const closeupReq: FieldRequest = {
+      centerCol: 32, centerRow: 32, spanKm: 0.128, resolution: 512, haloCells: 64, seed: 'c-1',
+    };
+
+    const p1 = client.runCloseup({
+      field,
+      worldviewId: 'standard-fantasy',
+      closeupRequest: closeupReq,
+    });
+    const w1 = MockWorker.instances[0];
+    const p2 = client.runCloseup({
+      field,
+      worldviewId: 'standard-fantasy',
+      closeupRequest: { ...closeupReq, resolution: 1024 },
+    });
+    const w2 = MockWorker.instances[1];
+    expect(w1.terminated).toBe(true);
+    await expect(p1).rejects.toThrow(/cancelled/i);
+
+    const goodCloseup = createEmptyFieldState({ ...closeupReq, resolution: 1024 }, 0.3, 0.4);
+    w2.emitMessage({ type: 'closeupComplete', requestId: 2, state: goodCloseup, elapsedMs: 199 });
+    const res = await p2;
+    expect(res.state.width).toBe(1024);
+    expect(res.state.spanKm).toBeCloseTo(0.128, 6);
+    expect(res.elapsedMs).toBe(199);
+    client.dispose();
+  });
 });

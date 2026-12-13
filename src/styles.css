@@ -249,11 +249,11 @@ html, body, #app {
 .ts-breadcrumb {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   background: #0d1424;
   border: 1px solid var(--border);
   border-radius: 7px;
-  padding: 4px;
+  padding: 3px;
 }
 
 .ts-crumb-btn {
@@ -262,8 +262,8 @@ html, body, #app {
   background: transparent;
   color: var(--muted);
   border-radius: 5px;
-  padding: 5px 6px;
-  font-size: 11px;
+  padding: 4px 3px;
+  font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;

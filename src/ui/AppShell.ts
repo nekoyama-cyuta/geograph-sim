@@ -43,10 +43,11 @@ import { ParameterPanel } from './ParameterPanel';
 import { RegionDiagnosticsPanel } from './RegionDiagnosticsPanel';
 import { RegionInspector } from './RegionInspector';
 
-type ViewMode = 'planet' | 'region' | 'basin' | 'field';
+type ViewMode = 'planet' | 'region' | 'basin' | 'field' | 'closeup';
 
 const BASIN_SPAN_KM = 32;
 const FIELD_SPAN_KM = 1.0;
+const CLOSEUP_SPAN_KM = 0.128;
 
 export class AppShell {
   private root: HTMLElement;
@@ -54,17 +55,20 @@ export class AppShell {
   private regionScene = new RegionScene();
   private basinScene = new BasinScene();
   private fieldScene = new FieldScene();
+  private closeupScene = new FieldScene();
   private worker = createSimWorkerClient();
 
   private inspector!: CellInspector;
   private regionInspector!: RegionInspector;
   private basinInspector!: BasinInspector;
   private fieldInspector!: FieldInspector;
+  private closeupInspector!: FieldInspector;
   private parameterPanel!: ParameterPanel;
   private diagnosticsPanel!: DiagnosticsPanel;
   private regionDiagnosticsPanel!: RegionDiagnosticsPanel;
   private basinDiagnosticsPanel!: BasinDiagnosticsPanel;
   private fieldDiagnosticsPanel!: FieldDiagnosticsPanel;
+  private closeupDiagnosticsPanel!: FieldDiagnosticsPanel;
 
   private viewMode: ViewMode = 'planet';
   private currentGrid: GeodesicGrid | null = null;
@@ -87,6 +91,12 @@ export class AppShell {
   private currentFieldState: FieldGridState | null = null;
   private fieldResolution: 512 | 1024 = 512;
   private fieldOverlayMode: FieldOverlayMode = 'normal';
+  private selectedFieldCol: number | null = null;
+  private selectedFieldRow: number | null = null;
+
+  private currentCloseupState: FieldGridState | null = null;
+  private closeupResolution: 512 | 1024 = 512;
+  private closeupOverlayMode: FieldOverlayMode = 'normal';
 
   private overlayMode: OverlayMode = 'normal';
   private seed = 'terra-42';
@@ -97,15 +107,18 @@ export class AppShell {
   private regionViewportEl!: HTMLElement;
   private basinViewportEl!: HTMLElement;
   private fieldViewportEl!: HTMLElement;
+  private closeupViewportEl!: HTMLElement;
   private planetSidebarEl!: HTMLElement;
   private regionSidebarEl!: HTMLElement;
   private basinSidebarEl!: HTMLElement;
   private fieldSidebarEl!: HTMLElement;
+  private closeupSidebarEl!: HTMLElement;
 
   private navPlanetBtn!: HTMLButtonElement;
   private navRegionBtn!: HTMLButtonElement;
   private navBasinBtn!: HTMLButtonElement;
   private navFieldBtn!: HTMLButtonElement;
+  private navCloseupBtn!: HTMLButtonElement;
 
   private statusEl!: HTMLElement;
   private progressBarEl!: HTMLElement;
@@ -132,7 +145,15 @@ export class AppShell {
   private fieldProgressBarEl!: HTMLElement;
   private fieldCancelBtn!: HTMLButtonElement;
   private fieldGenerateBtn!: HTMLButtonElement;
+  private closeupDrillBtn!: HTMLButtonElement;
+  private closeupDrillInfoEl!: HTMLElement;
   private walkHudEl!: HTMLElement;
+
+  private closeupStatusEl!: HTMLElement;
+  private closeupProgressBarEl!: HTMLElement;
+  private closeupCancelBtn!: HTMLButtonElement;
+  private closeupGenerateBtn!: HTMLButtonElement;
+  private closeupWalkHudEl!: HTMLElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -162,12 +183,17 @@ export class AppShell {
         `<button class="ts-overlay-btn ${item.id === this.fieldOverlayMode ? 'active' : ''}" data-field-overlay="${item.id}">${item.label}</button>`,
     ).join('');
 
+    const closeupOverlayButtons = FIELD_OVERLAY_LABELS.map(
+      (item) =>
+        `<button class="ts-overlay-btn ${item.id === this.closeupOverlayMode ? 'active' : ''}" data-closeup-overlay="${item.id}">${item.label}</button>`,
+    ).join('');
+
     this.root.innerHTML = `
       <div class="ts-layout">
         <aside class="ts-sidebar">
           <div class="ts-header">
             <h1>TerraSim</h1>
-            <span class="ts-badge" id="ts-mode-badge">Phase 2C · L0 惑星</span>
+            <span class="ts-badge" id="ts-mode-badge">Phase 2D · L0 惑星</span>
           </div>
 
           <nav class="ts-breadcrumb" aria-label="階層ナビゲーション">
@@ -177,7 +203,9 @@ export class AppShell {
             <span class="ts-crumb-sep">&gt;</span>
             <button id="ts-nav-basin" class="ts-crumb-btn" disabled>L2 盆地</button>
             <span class="ts-crumb-sep">&gt;</span>
-            <button id="ts-nav-field" class="ts-crumb-btn" disabled>L3 歩行</button>
+            <button id="ts-nav-field" class="ts-crumb-btn" disabled>L3 1km</button>
+            <span class="ts-crumb-sep">&gt;</span>
+            <button id="ts-nav-closeup" class="ts-crumb-btn" disabled>L4 128m</button>
           </nav>
 
           <div id="ts-planet-sidebar" style="display:flex;flex-direction:column;gap:12px;">
@@ -323,12 +351,55 @@ export class AppShell {
             </section>
 
             <section class="ts-section">
+              <div class="ts-section-title">L4 精密プレイエリア（128 m 四方 · 25 cm/頂点）</div>
+              <div id="ts-closeup-drill-info" class="ts-status">L3 地形上の任意地点をクリックして 128 m 枠を選択してください</div>
+              <button id="ts-closeup-drill-btn" class="ts-btn ts-btn-primary" disabled>この範囲を精密生成（L4 · 128m）</button>
+            </section>
+
+            <section class="ts-section">
               <div class="ts-section-title">L3 レイヤーオーバーレイ</div>
               <div class="ts-overlay-grid" id="ts-field-overlay-grid">
                 ${fieldOverlayButtons}
               </div>
             </section>
             <div id="ts-field-extra-panels" style="display:flex;flex-direction:column;gap:12px;"></div>
+          </div>
+
+          <div id="ts-closeup-sidebar" style="display:none;flex-direction:column;gap:12px;">
+            <section class="ts-section">
+              <div class="ts-section-title">L4 精密プレイエリアコントロール</div>
+              <label class="ts-label">解像度（128 m × 128 m）</label>
+              <select id="ts-closeup-res" class="ts-select">
+                <option value="512" selected>標準 (512×512 · 25 cm/頂点)</option>
+                <option value="1024">高精細 (1024×1024 · 12.5 cm/頂点)</option>
+              </select>
+              <label class="ts-label">標高誇張（1.0x = 実寸歩行比）: <span id="ts-closeup-exag-val">1.00x</span></label>
+              <input id="ts-closeup-exag" type="range" min="1" max="2" step="0.1" value="1" />
+              <div class="ts-row">
+                <button id="ts-closeup-cam-orbit" class="ts-btn ts-btn-primary" style="flex:1;">俯瞰ビュー</button>
+                <button id="ts-closeup-cam-walk" class="ts-btn ts-btn-secondary" style="flex:1;">🚶 地上歩行 (WASD)</button>
+              </div>
+              <div class="ts-toggle-row">
+                <label><input id="ts-closeup-toggle-veg" type="checkbox" checked /> 植生点群</label>
+                <label><input id="ts-closeup-toggle-rocks" type="checkbox" checked /> 岩塊・転石</label>
+              </div>
+              <div class="ts-row ts-actions">
+                <button id="ts-closeup-generate" class="ts-btn ts-btn-primary">L4 再生成</button>
+                <button id="ts-closeup-cancel" class="ts-btn ts-btn-danger" disabled>中断</button>
+              </div>
+              <div class="ts-progress-wrap">
+                <div id="ts-closeup-progress-bar" class="ts-progress-bar"></div>
+              </div>
+              <div id="ts-closeup-status" class="ts-status">待機中</div>
+            </section>
+
+            <section class="ts-section">
+              <div class="ts-section-title">L4 レイヤーオーバーレイ</div>
+              <div class="ts-overlay-grid" id="ts-closeup-overlay-grid">
+                ${closeupOverlayButtons}
+              </div>
+            </section>
+            <div id="ts-closeup-extra-panels" style="display:flex;flex-direction:column;gap:12px;"></div>
           </div>
         </aside>
 
@@ -339,6 +410,9 @@ export class AppShell {
           <div id="ts-field-viewport" style="width:100%;height:100%;position:relative;display:none;">
             <div id="ts-walk-hud" class="ts-walk-hud">俯瞰モード（左ドラッグ回転・右ドラッグ移動・ホイール拡大）</div>
           </div>
+          <div id="ts-closeup-viewport" style="width:100%;height:100%;position:relative;display:none;">
+            <div id="ts-closeup-walk-hud" class="ts-walk-hud">L4 精密ビュー（128 m × 128 m · 左ドラッグ回転・右ドラッグ移動・ホイール拡大）</div>
+          </div>
         </main>
       </div>
     `;
@@ -347,17 +421,21 @@ export class AppShell {
     this.regionSidebarEl = this.root.querySelector('#ts-region-sidebar') as HTMLElement;
     this.basinSidebarEl = this.root.querySelector('#ts-basin-sidebar') as HTMLElement;
     this.fieldSidebarEl = this.root.querySelector('#ts-field-sidebar') as HTMLElement;
+    this.closeupSidebarEl = this.root.querySelector('#ts-closeup-sidebar') as HTMLElement;
 
     this.planetViewportEl = this.root.querySelector('#ts-planet-viewport') as HTMLElement;
     this.regionViewportEl = this.root.querySelector('#ts-region-viewport') as HTMLElement;
     this.basinViewportEl = this.root.querySelector('#ts-basin-viewport') as HTMLElement;
     this.fieldViewportEl = this.root.querySelector('#ts-field-viewport') as HTMLElement;
+    this.closeupViewportEl = this.root.querySelector('#ts-closeup-viewport') as HTMLElement;
     this.walkHudEl = this.root.querySelector('#ts-walk-hud') as HTMLElement;
+    this.closeupWalkHudEl = this.root.querySelector('#ts-closeup-walk-hud') as HTMLElement;
 
     this.navPlanetBtn = this.root.querySelector('#ts-nav-planet') as HTMLButtonElement;
     this.navRegionBtn = this.root.querySelector('#ts-nav-region') as HTMLButtonElement;
     this.navBasinBtn = this.root.querySelector('#ts-nav-basin') as HTMLButtonElement;
     this.navFieldBtn = this.root.querySelector('#ts-nav-field') as HTMLButtonElement;
+    this.navCloseupBtn = this.root.querySelector('#ts-nav-closeup') as HTMLButtonElement;
 
     this.planetScene.mount(this.planetViewportEl);
     this.inspector = new CellInspector(this.planetViewportEl);
@@ -391,12 +469,26 @@ export class AppShell {
     });
 
     this.fieldScene.mount(this.fieldViewportEl);
-    this.fieldInspector = new FieldInspector(this.fieldViewportEl);
+    this.fieldInspector = new FieldInspector(this.fieldViewportEl, 'L3');
     this.fieldScene.onCellPick((cellIdx, isClick) => {
       this.fieldInspector.update(this.currentFieldState, standardFantasyProfile, cellIdx, isClick);
+      if (isClick && cellIdx !== null && this.currentFieldState && this.fieldScene.getCameraMode() === 'orbit') {
+        const row = Math.floor(cellIdx / this.currentFieldState.width);
+        const col = cellIdx - row * this.currentFieldState.width;
+        this.selectFieldPoint(col, row);
+      }
     });
     this.fieldScene.onWalkHudUpdate((text) => {
       this.walkHudEl.textContent = text;
+    });
+
+    this.closeupScene.mount(this.closeupViewportEl);
+    this.closeupInspector = new FieldInspector(this.closeupViewportEl, 'L4');
+    this.closeupScene.onCellPick((cellIdx, isClick) => {
+      this.closeupInspector.update(this.currentCloseupState, standardFantasyProfile, cellIdx, isClick);
+    });
+    this.closeupScene.onWalkHudUpdate((text) => {
+      this.closeupWalkHudEl.textContent = text;
     });
 
     const extraPanels = this.root.querySelector('#ts-extra-panels') as HTMLElement;
@@ -410,7 +502,10 @@ export class AppShell {
     this.basinDiagnosticsPanel = new BasinDiagnosticsPanel(basinExtraPanels);
 
     const fieldExtraPanels = this.root.querySelector('#ts-field-extra-panels') as HTMLElement;
-    this.fieldDiagnosticsPanel = new FieldDiagnosticsPanel(fieldExtraPanels);
+    this.fieldDiagnosticsPanel = new FieldDiagnosticsPanel(fieldExtraPanels, 'L3 フィールド', 'L2 盆地');
+
+    const closeupExtraPanels = this.root.querySelector('#ts-closeup-extra-panels') as HTMLElement;
+    this.closeupDiagnosticsPanel = new FieldDiagnosticsPanel(closeupExtraPanels, 'L4 精密 (128m)', 'L3 1km');
 
     this.statusEl = this.root.querySelector('#ts-status') as HTMLElement;
     this.progressBarEl = this.root.querySelector('#ts-progress-bar') as HTMLElement;
@@ -437,8 +532,15 @@ export class AppShell {
     this.fieldProgressBarEl = this.root.querySelector('#ts-field-progress-bar') as HTMLElement;
     this.fieldCancelBtn = this.root.querySelector('#ts-field-cancel') as HTMLButtonElement;
     this.fieldGenerateBtn = this.root.querySelector('#ts-field-generate') as HTMLButtonElement;
+    this.closeupDrillBtn = this.root.querySelector('#ts-closeup-drill-btn') as HTMLButtonElement;
+    this.closeupDrillInfoEl = this.root.querySelector('#ts-closeup-drill-info') as HTMLElement;
 
-    // 4-tier breadcrumb navigation
+    this.closeupStatusEl = this.root.querySelector('#ts-closeup-status') as HTMLElement;
+    this.closeupProgressBarEl = this.root.querySelector('#ts-closeup-progress-bar') as HTMLElement;
+    this.closeupCancelBtn = this.root.querySelector('#ts-closeup-cancel') as HTMLButtonElement;
+    this.closeupGenerateBtn = this.root.querySelector('#ts-closeup-generate') as HTMLButtonElement;
+
+    // 5-tier breadcrumb navigation
     this.navPlanetBtn.addEventListener('click', () => {
       if (this.viewMode === 'planet') return;
       this.abortInFlightAndResetButtons();
@@ -458,6 +560,11 @@ export class AppShell {
       if (this.viewMode === 'field' || !this.currentFieldState) return;
       this.abortInFlightAndResetButtons();
       this.setViewMode('field');
+    });
+    this.navCloseupBtn.addEventListener('click', () => {
+      if (this.viewMode === 'closeup' || !this.currentCloseupState) return;
+      this.abortInFlightAndResetButtons();
+      this.setViewMode('closeup');
     });
 
     // L0 controls
@@ -650,6 +757,71 @@ export class AppShell {
       this.fieldStatusEl.textContent = 'キャンセルしました';
       this.fieldCancelBtn.disabled = true;
       this.fieldGenerateBtn.disabled = false;
+      this.closeupDrillBtn.disabled = !(
+        this.currentFieldState &&
+        this.selectedFieldCol !== null &&
+        this.selectedFieldRow !== null
+      );
+    });
+
+    this.closeupDrillBtn.addEventListener('click', () => {
+      if (this.selectedFieldCol === null || this.selectedFieldRow === null) return;
+      this.setViewMode('closeup');
+      void this.generateCloseup();
+    });
+
+    // L4 Close-Up controls
+    const closeupResSelect = this.root.querySelector('#ts-closeup-res') as HTMLSelectElement;
+    closeupResSelect.addEventListener('change', () => {
+      this.closeupResolution = Number(closeupResSelect.value) === 1024 ? 1024 : 512;
+    });
+
+    const closeupExagInput = this.root.querySelector('#ts-closeup-exag') as HTMLInputElement;
+    const closeupExagVal = this.root.querySelector('#ts-closeup-exag-val') as HTMLElement;
+    closeupExagInput.addEventListener('input', () => {
+      const v = Number(closeupExagInput.value);
+      closeupExagVal.textContent = `${v.toFixed(2)}x`;
+      this.closeupScene.setExaggeration(v);
+    });
+
+    const closeupOrbitBtn = this.root.querySelector('#ts-closeup-cam-orbit') as HTMLButtonElement;
+    const closeupWalkBtn = this.root.querySelector('#ts-closeup-cam-walk') as HTMLButtonElement;
+    const syncCloseupWalkButtons = (mode: 'orbit' | 'walk') => {
+      closeupOrbitBtn.className = `ts-btn ${mode === 'orbit' ? 'ts-btn-primary' : 'ts-btn-secondary'}`;
+      closeupWalkBtn.className = `ts-btn ${mode === 'walk' ? 'ts-btn-primary' : 'ts-btn-secondary'}`;
+    };
+    syncCloseupWalkButtons('orbit');
+    closeupOrbitBtn.addEventListener('click', () => {
+      closeupOrbitBtn.blur();
+      this.closeupScene.setCameraMode('orbit');
+      syncCloseupWalkButtons('orbit');
+    });
+    closeupWalkBtn.addEventListener('click', () => {
+      closeupWalkBtn.blur();
+      this.closeupScene.setCameraMode('walk');
+      syncCloseupWalkButtons('walk');
+    });
+
+    const closeupToggleVeg = this.root.querySelector('#ts-closeup-toggle-veg') as HTMLInputElement;
+    closeupToggleVeg.addEventListener('change', () => {
+      this.closeupScene.setVegetationVisible(closeupToggleVeg.checked);
+    });
+    const closeupToggleRocks = this.root.querySelector('#ts-closeup-toggle-rocks') as HTMLInputElement;
+    closeupToggleRocks.addEventListener('change', () => {
+      this.closeupScene.setRocksVisible(closeupToggleRocks.checked);
+    });
+
+    this.closeupGenerateBtn.addEventListener('click', () => {
+      void this.generateCloseup();
+    });
+
+    this.closeupCancelBtn.addEventListener('click', () => {
+      this.activeGenId++;
+      this.worker.cancel();
+      this.closeupProgressBarEl.style.width = '0%';
+      this.closeupStatusEl.textContent = 'キャンセルしました';
+      this.closeupCancelBtn.disabled = true;
+      this.closeupGenerateBtn.disabled = false;
     });
 
     // Overlay button grids
@@ -688,6 +860,15 @@ export class AppShell {
       fieldOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => el.classList.toggle('active', el === btn));
       this.refreshFieldOverlay();
     });
+
+    const closeupOverlayGrid = this.root.querySelector('#ts-closeup-overlay-grid') as HTMLElement;
+    closeupOverlayGrid.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest('button[data-closeup-overlay]') as HTMLButtonElement | null;
+      if (!btn) return;
+      this.closeupOverlayMode = btn.dataset.closeupOverlay as FieldOverlayMode;
+      closeupOverlayGrid.querySelectorAll('.ts-overlay-btn').forEach((el) => el.classList.toggle('active', el === btn));
+      this.refreshCloseupOverlay();
+    });
   }
 
   private abortInFlightAndResetButtons(): void {
@@ -712,6 +893,13 @@ export class AppShell {
     );
     this.fieldCancelBtn.disabled = true;
     this.fieldGenerateBtn.disabled = false;
+    this.closeupDrillBtn.disabled = !(
+      this.currentFieldState &&
+      this.selectedFieldCol !== null &&
+      this.selectedFieldRow !== null
+    );
+    this.closeupCancelBtn.disabled = true;
+    this.closeupGenerateBtn.disabled = false;
   }
 
   private updateBreadcrumbs(): void {
@@ -719,10 +907,12 @@ export class AppShell {
     this.navRegionBtn.classList.toggle('active', this.viewMode === 'region');
     this.navBasinBtn.classList.toggle('active', this.viewMode === 'basin');
     this.navFieldBtn.classList.toggle('active', this.viewMode === 'field');
+    this.navCloseupBtn.classList.toggle('active', this.viewMode === 'closeup');
 
     this.navRegionBtn.disabled = !this.currentRegionState && this.viewMode !== 'region';
     this.navBasinBtn.disabled = !this.currentBasinState && this.viewMode !== 'basin';
     this.navFieldBtn.disabled = !this.currentFieldState && this.viewMode !== 'field';
+    this.navCloseupBtn.disabled = !this.currentCloseupState && this.viewMode !== 'closeup';
   }
 
   private setViewMode(mode: ViewMode): void {
@@ -733,21 +923,25 @@ export class AppShell {
     this.regionSidebarEl.style.display = mode === 'region' ? 'flex' : 'none';
     this.basinSidebarEl.style.display = mode === 'basin' ? 'flex' : 'none';
     this.fieldSidebarEl.style.display = mode === 'field' ? 'flex' : 'none';
+    this.closeupSidebarEl.style.display = mode === 'closeup' ? 'flex' : 'none';
 
     this.planetViewportEl.style.display = mode === 'planet' ? 'block' : 'none';
     this.regionViewportEl.style.display = mode === 'region' ? 'block' : 'none';
     this.basinViewportEl.style.display = mode === 'basin' ? 'block' : 'none';
     this.fieldViewportEl.style.display = mode === 'field' ? 'block' : 'none';
+    this.closeupViewportEl.style.display = mode === 'closeup' ? 'block' : 'none';
 
     this.planetScene.setActive(mode === 'planet');
     this.regionScene.setActive(mode === 'region');
     this.basinScene.setActive(mode === 'basin');
     this.fieldScene.setActive(mode === 'field');
+    this.closeupScene.setActive(mode === 'closeup');
 
-    if (mode === 'planet') badge.textContent = 'Phase 2C · L0 惑星';
-    else if (mode === 'region') badge.textContent = 'Phase 2C · L1 地方 (512km)';
-    else if (mode === 'basin') badge.textContent = 'Phase 2C · L2 盆地 (32km)';
-    else badge.textContent = 'Phase 2C · L3 歩行 (1km)';
+    if (mode === 'planet') badge.textContent = 'Phase 2D · L0 惑星';
+    else if (mode === 'region') badge.textContent = 'Phase 2D · L1 地方 (512km)';
+    else if (mode === 'basin') badge.textContent = 'Phase 2D · L2 盆地 (32km)';
+    else if (mode === 'field') badge.textContent = 'Phase 2D · L3 歩行 (1km)';
+    else badge.textContent = 'Phase 2D · L4 精密 (128m)';
 
     this.updateBreadcrumbs();
   }
@@ -800,6 +994,24 @@ export class AppShell {
     this.fieldDrillInfoEl.textContent = `選択中: (${col}, ${row}) · 標高 ${elev}m${wd > 0.1 ? ` · 水深 ${wd.toFixed(1)}m` : ''}`;
     this.fieldDrillBtn.disabled = false;
     this.basinScene.setSelectionFootprint(col, row, FIELD_SPAN_KM);
+  }
+
+  private selectFieldPoint(rawCol: number, rawRow: number): void {
+    const field = this.currentFieldState;
+    if (!field) return;
+    const halfSpanCells = Math.ceil((CLOSEUP_SPAN_KM * 0.5) / Math.max(0.0005, field.cellSizeKm));
+    const col = Math.max(halfSpanCells, Math.min(field.width - 1 - halfSpanCells, rawCol));
+    const row = Math.max(halfSpanCells, Math.min(field.height - 1 - halfSpanCells, rawRow));
+    this.selectedFieldCol = col;
+    this.selectedFieldRow = row;
+
+    const idx = row * field.width + col;
+    const elev = (field.bedrockMeters[idx] + field.sedimentMeters[idx]).toFixed(1);
+    const slopeDeg = ((field.slopeRad[idx] * 180) / Math.PI).toFixed(1);
+    const wd = field.waterDepthMeters[idx];
+    this.closeupDrillInfoEl.textContent = `選択中: (${col}, ${row}) · 標高 ${elev}m · 傾斜 ${slopeDeg}°${wd > 0.08 ? ` · 水深 ${wd.toFixed(1)}m` : ''}`;
+    this.closeupDrillBtn.disabled = false;
+    this.fieldScene.setSelectionFootprint(col, row, CLOSEUP_SPAN_KM);
   }
 
   private pickDefaultScenicCell(grid: GeodesicGrid, state: PlanetGridState): number {
@@ -884,6 +1096,37 @@ export class AppShell {
     return [bestC, bestR];
   }
 
+  private pickDefaultScenicFieldPoint(field: FieldGridState): [number, number] {
+    const W = field.width;
+    const H = field.height;
+    const margin = Math.max(12, Math.ceil((CLOSEUP_SPAN_KM * 0.5) / Math.max(0.0005, field.cellSizeKm)) + 4);
+    let bestC = W >> 1;
+    let bestR = H >> 1;
+    let bestScore = -1e9;
+
+    const stride = Math.max(2, Math.floor(W / 64));
+    for (let r = margin; r < H - margin; r += stride) {
+      for (let c = margin; c < W - margin; c += stride) {
+        const idx = r * W + c;
+        const e = field.bedrockMeters[idx] + field.sedimentMeters[idx];
+        // Prefer dry scenic terrain (bankside / ravine / ridge slope) rather than centering inside deep water
+        if (e > 0.5 && field.isLake[idx] === 0 && field.waterDepthMeters[idx] <= 0.05) {
+          const slopeDeg = (field.slopeRad[idx] * 180) / Math.PI;
+          const bankBonus = field.wetnessMask[idx] * 190;
+          const terrainInterest = Math.min(280, slopeDeg * 16) + Math.abs(field.solarAspect[idx]) * 110;
+          const walkableBonus = field.walkability[idx] === 0 ? 150 : field.walkability[idx] === 1 ? 90 : 0;
+          const score = bankBonus + terrainInterest + walkableBonus;
+          if (score > bestScore) {
+            bestScore = score;
+            bestC = c;
+            bestR = r;
+          }
+        }
+      }
+    }
+    return [bestC, bestR];
+  }
+
   private refreshOverlay(): void {
     if (!this.currentGrid || !this.currentState) return;
     const colors = computeOverlayColors(this.currentGrid, this.currentState, standardFantasyProfile, this.overlayMode);
@@ -929,10 +1172,23 @@ export class AppShell {
     );
   }
 
+  private refreshCloseupOverlay(): void {
+    if (!this.currentCloseupState) return;
+    const colors = computeFieldOverlayColors(this.currentCloseupState, standardFantasyProfile, this.closeupOverlayMode);
+    this.closeupScene.setPbrMode(this.closeupOverlayMode === 'normal');
+    this.closeupScene.updateVertexColors(colors);
+    this.closeupScene.setWaterVisible(
+      this.closeupOverlayMode === 'normal' || this.closeupOverlayMode === 'elevation',
+    );
+  }
+
   private bindWorkerProgress(): void {
     this.worker.onProgress((p) => {
       const pct = Math.round(p.progress01 * 100);
-      if (this.viewMode === 'field') {
+      if (this.viewMode === 'closeup') {
+        this.closeupProgressBarEl.style.width = `${pct}%`;
+        this.closeupStatusEl.textContent = `L4 計算中: ${p.stageId} (${pct}%)`;
+      } else if (this.viewMode === 'field') {
         this.fieldProgressBarEl.style.width = `${pct}%`;
         this.fieldStatusEl.textContent = `L3 計算中: ${p.stageId} (${pct}%)`;
       } else if (this.viewMode === 'basin') {
@@ -948,11 +1204,21 @@ export class AppShell {
     });
   }
 
+  private invalidateCloseupTier(): void {
+    this.currentCloseupState = null;
+    this.closeupScene.clear();
+    this.closeupInspector.clear();
+    this.closeupDiagnosticsPanel.update(null);
+  }
+
   private invalidateFieldTier(): void {
     this.currentFieldState = null;
+    this.selectedFieldCol = null;
+    this.selectedFieldRow = null;
     this.fieldScene.clear();
     this.fieldInspector.clear();
     this.fieldDiagnosticsPanel.update(null);
+    this.invalidateCloseupTier();
   }
 
   private invalidateBasinAndFieldTiers(): void {
@@ -1159,6 +1425,7 @@ export class AppShell {
 
     this.fieldCancelBtn.disabled = false;
     this.fieldGenerateBtn.disabled = true;
+    this.closeupDrillBtn.disabled = true;
     this.fieldProgressBarEl.style.width = '6%';
     this.fieldStatusEl.textContent = 'L3 フィールド・歩行地形を生成中...';
 
@@ -1183,6 +1450,7 @@ export class AppShell {
       if (genId !== this.activeGenId) return;
 
       this.currentFieldState = res.state;
+      this.invalidateCloseupTier();
       this.updateBreadcrumbs();
 
       this.fieldInspector.setPinned(null);
@@ -1198,6 +1466,9 @@ export class AppShell {
       }
       this.refreshFieldOverlay();
 
+      const [scenicC, scenicR] = this.pickDefaultScenicFieldPoint(this.currentFieldState);
+      this.selectFieldPoint(scenicC, scenicR);
+
       const cellM = (res.state.cellSizeKm * 1000).toFixed(2);
       this.fieldProgressBarEl.style.width = '100%';
       this.fieldStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${cellM} m/頂点)`;
@@ -1208,6 +1479,73 @@ export class AppShell {
       if (genId === this.activeGenId) {
         this.fieldCancelBtn.disabled = true;
         this.fieldGenerateBtn.disabled = false;
+        this.closeupDrillBtn.disabled = !(
+          this.currentFieldState &&
+          this.selectedFieldCol !== null &&
+          this.selectedFieldRow !== null
+        );
+      }
+    }
+  }
+
+  async generateCloseup(): Promise<void> {
+    if (!this.currentFieldState || this.selectedFieldCol === null || this.selectedFieldRow === null) return;
+    const genId = ++this.activeGenId;
+    const resChoice = this.closeupResolution;
+    const centerCol = this.selectedFieldCol;
+    const centerRow = this.selectedFieldRow;
+
+    this.closeupCancelBtn.disabled = false;
+    this.closeupGenerateBtn.disabled = true;
+    this.closeupProgressBarEl.style.width = '6%';
+    this.closeupStatusEl.textContent = 'L4 精密プレイエリア（128 m）を生成中...';
+
+    const req: FieldRequest = {
+      centerCol,
+      centerRow,
+      spanKm: CLOSEUP_SPAN_KM,
+      resolution: resChoice,
+      haloCells: 64,
+      seed: this.seed,
+    };
+
+    try {
+      const overrides = this.parameterPanel.getOverrides();
+      const res = await this.worker.runCloseup({
+        field: this.currentFieldState,
+        worldviewId: overrides.worldviewId,
+        physicsOverrides: overrides.physicsOverrides,
+        erosionOverrides: overrides.erosionOverrides,
+        closeupRequest: req,
+      });
+      if (genId !== this.activeGenId) return;
+
+      this.currentCloseupState = res.state;
+      this.updateBreadcrumbs();
+
+      this.closeupInspector.setPinned(null);
+      this.closeupDiagnosticsPanel.update(res.state.diagnostics);
+      const colors = computeFieldOverlayColors(this.currentCloseupState, standardFantasyProfile, this.closeupOverlayMode);
+      this.closeupScene.setPbrMode(this.closeupOverlayMode === 'normal');
+      this.closeupScene.updateField(this.currentCloseupState, colors);
+      const closeupOrbitBtn = this.root.querySelector('#ts-closeup-cam-orbit') as HTMLButtonElement | null;
+      const closeupWalkBtn = this.root.querySelector('#ts-closeup-cam-walk') as HTMLButtonElement | null;
+      if (closeupOrbitBtn && closeupWalkBtn) {
+        closeupOrbitBtn.className = 'ts-btn ts-btn-primary';
+        closeupWalkBtn.className = 'ts-btn ts-btn-secondary';
+      }
+      this.refreshCloseupOverlay();
+
+      const cellCm = (res.state.cellSizeKm * 100000).toFixed(1);
+      this.closeupProgressBarEl.style.width = '100%';
+      this.closeupStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${cellCm} cm/頂点)`;
+    } catch (err) {
+      if (genId !== this.activeGenId) return;
+      this.closeupStatusEl.textContent = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (genId === this.activeGenId) {
+        this.closeupCancelBtn.disabled = true;
+        this.closeupGenerateBtn.disabled = false;
       }
     }
   }
