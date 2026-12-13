@@ -1,8 +1,15 @@
-import { runBasinPipeline } from '../sim-core/basin/basinPipeline';
+import {
+  extendBasinEvolution,
+  finalizeBasinEpoch,
+  runBasinPipeline,
+} from '../sim-core/basin/basinPipeline';
 import {
   collectBasinTransferableBuffers,
+  type BasinEpochPreviewFrame,
+  type BasinEvolutionCheckpoint,
   type BasinGridState,
   type BasinRequest,
+  type BasinTimeHistory,
 } from '../sim-core/basin/types';
 import { runCloseupPipeline } from '../sim-core/closeup/closeupPipeline';
 import { runFieldPipeline } from '../sim-core/field/fieldPipeline';
@@ -63,6 +70,32 @@ export interface WorkerRunBasinRequest {
   readonly basinRequest: BasinRequest;
 }
 
+export interface WorkerExtendBasinTimeRequest {
+  readonly type: 'extendBasinTime';
+  readonly requestId: number;
+  readonly checkpoint: BasinEvolutionCheckpoint;
+  readonly timeHistory: BasinTimeHistory;
+  readonly region: RegionGridState;
+  readonly worldviewId: string;
+  readonly physicsOverrides?: Partial<PlanetPhysicsConfig>;
+  readonly erosionOverrides?: Partial<ErosionConfig>;
+  readonly basinRequest: BasinRequest;
+  readonly deltaMyr: number;
+  readonly upliftActive: boolean;
+}
+
+export interface WorkerFinalizeBasinEpochRequest {
+  readonly type: 'finalizeBasinEpoch';
+  readonly requestId: number;
+  readonly basin: BasinGridState;
+  readonly region: RegionGridState;
+  readonly worldviewId: string;
+  readonly physicsOverrides?: Partial<PlanetPhysicsConfig>;
+  readonly erosionOverrides?: Partial<ErosionConfig>;
+  readonly basinRequest: BasinRequest;
+  readonly frameIndex: number;
+}
+
 export interface WorkerRunFieldRequest {
   readonly type: 'runField';
   readonly requestId: number;
@@ -92,6 +125,8 @@ export type WorkerRequestMessage =
   | WorkerRunRequest
   | WorkerRunRegionRequest
   | WorkerRunBasinRequest
+  | WorkerExtendBasinTimeRequest
+  | WorkerFinalizeBasinEpochRequest
   | WorkerRunFieldRequest
   | WorkerRunCloseupRequest
   | WorkerCancelRequest;
@@ -114,6 +149,12 @@ export interface WorkerRegionCompleteMessage {
   readonly requestId: number;
   readonly state: RegionGridState;
   readonly elapsedMs: number;
+}
+
+export interface WorkerBasinEpochMessage {
+  readonly type: 'basinEpoch';
+  readonly requestId: number;
+  readonly frame: BasinEpochPreviewFrame;
 }
 
 export interface WorkerBasinCompleteMessage {
@@ -150,6 +191,7 @@ export interface WorkerCancelledMessage {
 
 export type WorkerResponseMessage =
   | WorkerProgressMessage
+  | WorkerBasinEpochMessage
   | WorkerCompleteMessage
   | WorkerRegionCompleteMessage
   | WorkerBasinCompleteMessage
@@ -283,6 +325,94 @@ self.onmessage = (event: MessageEvent<WorkerRequestMessage>): void => {
             };
             self.postMessage(progressMsg);
           },
+          onEpochPreview: (frame) => {
+            if (activeRequestId !== reqId) return;
+            // Structured-clone preview frame without detaching buffers kept for final state.timeHistory
+            const epochMsg: WorkerBasinEpochMessage = {
+              type: 'basinEpoch',
+              requestId: reqId,
+              frame,
+            };
+            self.postMessage(epochMsg);
+          },
+        },
+      );
+
+      const elapsedMs = performance.now() - start;
+      const completeMsg: WorkerBasinCompleteMessage = {
+        type: 'basinComplete',
+        requestId: reqId,
+        state,
+        elapsedMs,
+      };
+      const transferables = collectBasinTransferableBuffers(state);
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
+      return;
+    }
+
+    if (msg.type === 'extendBasinTime') {
+      const profile = resolveProfile(msg.worldviewId, msg.physicsOverrides, msg.erosionOverrides);
+      const state = extendBasinEvolution(
+        msg.checkpoint,
+        msg.timeHistory,
+        msg.region,
+        profile,
+        msg.basinRequest,
+        profile.planetPhysics.radiusKm,
+        msg.deltaMyr,
+        msg.upliftActive,
+        {
+          isCancelled: () => activeRequestId !== reqId,
+          onProgress: (p) => {
+            if (activeRequestId !== reqId) return;
+            const progressMsg: WorkerProgressMessage = {
+              type: 'progress',
+              requestId: reqId,
+              progress: {
+                stageId: p.stageId,
+                layer: 'biome_surface',
+                index: 0,
+                total: 6,
+                progress01: p.progress01,
+              },
+            };
+            self.postMessage(progressMsg);
+          },
+          onEpochPreview: (frame) => {
+            if (activeRequestId !== reqId) return;
+            const epochMsg: WorkerBasinEpochMessage = {
+              type: 'basinEpoch',
+              requestId: reqId,
+              frame,
+            };
+            self.postMessage(epochMsg);
+          },
+        },
+      );
+
+      const elapsedMs = performance.now() - start;
+      const completeMsg: WorkerBasinCompleteMessage = {
+        type: 'basinComplete',
+        requestId: reqId,
+        state,
+        elapsedMs,
+      };
+      const transferables = collectBasinTransferableBuffers(state);
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
+      return;
+    }
+
+    if (msg.type === 'finalizeBasinEpoch') {
+      const profile = resolveProfile(msg.worldviewId, msg.physicsOverrides, msg.erosionOverrides);
+      const state = finalizeBasinEpoch(
+        msg.basin,
+        msg.region,
+        profile,
+        msg.basinRequest,
+        profile.planetPhysics.radiusKm,
+        msg.frameIndex,
+        {
+          isCancelled: () => activeRequestId !== reqId,
         },
       );
 

@@ -87,6 +87,10 @@ export class AppShell {
   private basinOverlayMode: BasinOverlayMode = 'normal';
   private selectedBasinCol: number | null = null;
   private selectedBasinRow: number | null = null;
+  private basinTimelineIndex = 0;
+  private basinPlayTimer: number | null = null;
+  private basinExtendUplift = true;
+  private basinReceivedFirstPreview = false;
 
   private currentFieldState: FieldGridState | null = null;
   private fieldResolution: 512 | 1024 = 512;
@@ -138,6 +142,13 @@ export class AppShell {
   private basinProgressBarEl!: HTMLElement;
   private basinCancelBtn!: HTMLButtonElement;
   private basinGenerateBtn!: HTMLButtonElement;
+  private basinTimeSliderEl!: HTMLInputElement;
+  private basinTimeLabelEl!: HTMLElement;
+  private basinPlayBtn!: HTMLButtonElement;
+  private basinExtendBtn!: HTMLButtonElement;
+  private basinRegimeUpliftBtn!: HTMLButtonElement;
+  private basinRegimeQuiescentBtn!: HTMLButtonElement;
+  private basinTimeHudEl!: HTMLElement;
   private fieldDrillBtn!: HTMLButtonElement;
   private fieldDrillInfoEl!: HTMLElement;
 
@@ -308,6 +319,23 @@ export class AppShell {
             </section>
 
             <section class="ts-section">
+              <div class="ts-section-title">地質時間コントロール（L1 ネスティング同期）</div>
+              <label class="ts-label">
+                <span>地質年代</span>
+                <span id="ts-basin-time-label">待機中</span>
+              </label>
+              <div class="ts-row">
+                <button id="ts-basin-play" class="ts-btn ts-btn-secondary" disabled style="min-width:64px;">▶ 再生</button>
+                <input id="ts-basin-time-slider" type="range" min="0" max="0" step="1" value="0" disabled style="flex:1;" />
+              </div>
+              <div class="ts-row">
+                <button id="ts-regime-uplift" class="ts-btn ts-btn-primary" style="flex:1;font-size:11px;padding:5px 6px;">⛰ 隆起継続</button>
+                <button id="ts-regime-quiescent" class="ts-btn ts-btn-secondary" style="flex:1;font-size:11px;padding:5px 6px;">🌾 隆起停止</button>
+              </div>
+              <button id="ts-basin-extend" class="ts-btn ts-btn-primary" disabled>＋1.0 Myr 進める（親境界同期）</button>
+            </section>
+
+            <section class="ts-section">
               <div class="ts-section-title">L3 フィールド・歩行スケール（1 km 四方）</div>
               <div id="ts-field-drill-info" class="ts-status">L2 地形上の任意地点をクリックして選択してください</div>
               <button id="ts-field-drill-btn" class="ts-btn ts-btn-primary" disabled>このフィールドを歩行スケール生成（L3 · 1km）</button>
@@ -406,7 +434,9 @@ export class AppShell {
         <main class="ts-viewport">
           <div id="ts-planet-viewport" style="width:100%;height:100%;position:relative;"></div>
           <div id="ts-region-viewport" style="width:100%;height:100%;position:relative;display:none;"></div>
-          <div id="ts-basin-viewport" style="width:100%;height:100%;position:relative;display:none;"></div>
+          <div id="ts-basin-viewport" style="width:100%;height:100%;position:relative;display:none;">
+            <div id="ts-basin-time-hud" class="ts-walk-hud">L2 盆地・渓谷（32 km × 32 km · 親 L1 ネスティング待機中）</div>
+          </div>
           <div id="ts-field-viewport" style="width:100%;height:100%;position:relative;display:none;">
             <div id="ts-walk-hud" class="ts-walk-hud">俯瞰モード（左ドラッグ回転・右ドラッグ移動・ホイール拡大）</div>
           </div>
@@ -525,6 +555,13 @@ export class AppShell {
     this.basinProgressBarEl = this.root.querySelector('#ts-basin-progress-bar') as HTMLElement;
     this.basinCancelBtn = this.root.querySelector('#ts-basin-cancel') as HTMLButtonElement;
     this.basinGenerateBtn = this.root.querySelector('#ts-basin-generate') as HTMLButtonElement;
+    this.basinTimeSliderEl = this.root.querySelector('#ts-basin-time-slider') as HTMLInputElement;
+    this.basinTimeLabelEl = this.root.querySelector('#ts-basin-time-label') as HTMLElement;
+    this.basinPlayBtn = this.root.querySelector('#ts-basin-play') as HTMLButtonElement;
+    this.basinExtendBtn = this.root.querySelector('#ts-basin-extend') as HTMLButtonElement;
+    this.basinRegimeUpliftBtn = this.root.querySelector('#ts-regime-uplift') as HTMLButtonElement;
+    this.basinRegimeQuiescentBtn = this.root.querySelector('#ts-regime-quiescent') as HTMLButtonElement;
+    this.basinTimeHudEl = this.root.querySelector('#ts-basin-time-hud') as HTMLElement;
     this.fieldDrillBtn = this.root.querySelector('#ts-field-drill-btn') as HTMLButtonElement;
     this.fieldDrillInfoEl = this.root.querySelector('#ts-field-drill-info') as HTMLElement;
 
@@ -685,13 +722,41 @@ export class AppShell {
       void this.generateBasin();
     });
 
+    this.basinTimeSliderEl.addEventListener('input', () => {
+      this.stopBasinPlayback();
+      this.selectBasinTimelineFrame(Number(this.basinTimeSliderEl.value));
+    });
+
+    this.basinPlayBtn.addEventListener('click', () => {
+      this.toggleBasinPlayback();
+    });
+
+    const syncRegimeButtons = () => {
+      this.basinRegimeUpliftBtn.className = `ts-btn ${this.basinExtendUplift ? 'ts-btn-primary' : 'ts-btn-secondary'}`;
+      this.basinRegimeQuiescentBtn.className = `ts-btn ${!this.basinExtendUplift ? 'ts-btn-primary' : 'ts-btn-secondary'}`;
+    };
+    this.basinRegimeUpliftBtn.addEventListener('click', () => {
+      this.basinExtendUplift = true;
+      syncRegimeButtons();
+    });
+    this.basinRegimeQuiescentBtn.addEventListener('click', () => {
+      this.basinExtendUplift = false;
+      syncRegimeButtons();
+    });
+
+    this.basinExtendBtn.addEventListener('click', () => {
+      void this.extendBasinByOneMyr();
+    });
+
     this.basinCancelBtn.addEventListener('click', () => {
+      this.stopBasinPlayback();
       this.activeGenId++;
       this.worker.cancel();
       this.basinProgressBarEl.style.width = '0%';
       this.basinStatusEl.textContent = 'キャンセルしました';
       this.basinCancelBtn.disabled = true;
       this.basinGenerateBtn.disabled = false;
+      this.basinExtendBtn.disabled = !this.currentBasinState?.checkpoint;
       this.fieldDrillBtn.disabled = !(
         this.currentBasinState &&
         this.selectedBasinCol !== null &&
@@ -872,6 +937,7 @@ export class AppShell {
   }
 
   private abortInFlightAndResetButtons(): void {
+    this.stopBasinPlayback();
     this.activeGenId++;
     this.worker.cancel();
     this.cancelBtn.disabled = true;
@@ -886,6 +952,7 @@ export class AppShell {
     );
     this.basinCancelBtn.disabled = true;
     this.basinGenerateBtn.disabled = false;
+    this.basinExtendBtn.disabled = !this.currentBasinState?.checkpoint;
     this.fieldDrillBtn.disabled = !(
       this.currentBasinState &&
       this.selectedBasinCol !== null &&
@@ -937,11 +1004,11 @@ export class AppShell {
     this.fieldScene.setActive(mode === 'field');
     this.closeupScene.setActive(mode === 'closeup');
 
-    if (mode === 'planet') badge.textContent = 'Phase 2D · L0 惑星';
-    else if (mode === 'region') badge.textContent = 'Phase 2D · L1 地方 (512km)';
-    else if (mode === 'basin') badge.textContent = 'Phase 2D · L2 盆地 (32km)';
-    else if (mode === 'field') badge.textContent = 'Phase 2D · L3 歩行 (1km)';
-    else badge.textContent = 'Phase 2D · L4 精密 (128m)';
+    if (mode === 'planet') badge.textContent = 'Phase 3 · L0 惑星';
+    else if (mode === 'region') badge.textContent = 'Phase 3 · L1 地方 (512km)';
+    else if (mode === 'basin') badge.textContent = 'Phase 3 · L2 盆地 (32km)';
+    else if (mode === 'field') badge.textContent = 'Phase 3 · L3 歩行 (1km)';
+    else badge.textContent = 'Phase 3 · L4 精密 (128m)';
 
     this.updateBreadcrumbs();
   }
@@ -1152,6 +1219,12 @@ export class AppShell {
 
   private refreshBasinOverlay(): void {
     if (!this.currentBasinState) return;
+    const hist = this.currentBasinState.timeHistory;
+    if (hist && this.basinTimelineIndex < hist.frames.length - 1) {
+      const frame = hist.frames[this.basinTimelineIndex];
+      this.basinScene.updateEpochPreview(frame, BASIN_SPAN_KM, this.basinOverlayMode, false);
+      return;
+    }
     const colors = computeBasinOverlayColors(this.currentBasinState, standardFantasyProfile, this.basinOverlayMode);
     this.basinScene.updateVertexColors(colors);
     this.basinScene.setWaterVisible(
@@ -1159,6 +1232,103 @@ export class AppShell {
         this.basinOverlayMode === 'elevation' ||
         this.basinOverlayMode === 'hydrology',
     );
+  }
+
+  private stopBasinPlayback(): void {
+    if (this.basinPlayTimer !== null) {
+      window.clearInterval(this.basinPlayTimer);
+      this.basinPlayTimer = null;
+    }
+    if (this.basinPlayBtn) {
+      this.basinPlayBtn.textContent = '▶ 再生';
+    }
+  }
+
+  private toggleBasinPlayback(): void {
+    const frames = this.currentBasinState?.timeHistory?.frames;
+    if (!frames || frames.length < 2) return;
+    if (this.basinPlayTimer !== null) {
+      this.stopBasinPlayback();
+      return;
+    }
+    if (this.basinTimelineIndex >= frames.length - 1) {
+      this.selectBasinTimelineFrame(0);
+    }
+    this.basinPlayBtn.textContent = '⏸ 停止';
+    this.basinPlayTimer = window.setInterval(() => {
+      const curFrames = this.currentBasinState?.timeHistory?.frames;
+      if (!curFrames || curFrames.length < 2 || this.viewMode !== 'basin') {
+        this.stopBasinPlayback();
+        return;
+      }
+      const next = this.basinTimelineIndex + 1;
+      if (next >= curFrames.length) {
+        this.selectBasinTimelineFrame(curFrames.length - 1);
+        this.stopBasinPlayback();
+      } else {
+        this.selectBasinTimelineFrame(next);
+      }
+    }, 480);
+  }
+
+  private selectBasinTimelineFrame(index: number): void {
+    const state = this.currentBasinState;
+    const frames = state?.timeHistory?.frames;
+    if (!state || !frames || frames.length === 0) return;
+    const clamped = Math.max(0, Math.min(frames.length - 1, index));
+    this.basinTimelineIndex = clamped;
+    this.basinTimeSliderEl.value = String(clamped);
+
+    const frame = frames[clamped];
+    const isLatest = clamped === frames.length - 1;
+    const ageLabel =
+      frame.timeMyr < 0.05
+        ? '初期場'
+        : frame.timeMyr < 1.8
+          ? '幼年期（隆起・下刻開始）'
+          : frame.timeMyr < 3.6
+            ? '壮年期（樹枝状開析）'
+            : '成熟期（山塊＋沖積平野）';
+
+    this.basinTimeLabelEl.textContent = `${frame.timeMyr.toFixed(2)} Myr`;
+    this.basinTimeHudEl.textContent = isLatest
+      ? `地質年代: ${frame.timeMyr.toFixed(2)} Myr（${ageLabel} · フル解像度）`
+      : `⏳ タイムライン観察: ${frame.timeMyr.toFixed(2)} Myr（${ageLabel}）`;
+
+    if (isLatest) {
+      this.basinScene.restoreFullBasin();
+      this.refreshBasinOverlay();
+    } else {
+      this.basinScene.updateEpochPreview(frame, BASIN_SPAN_KM, this.basinOverlayMode, false);
+    }
+  }
+
+  private syncBasinTimelineControls(state: BasinGridState | null): void {
+    this.stopBasinPlayback();
+    const frames = state?.timeHistory?.frames;
+    if (!state || !frames || frames.length === 0) {
+      this.basinTimelineIndex = 0;
+      this.basinTimeSliderEl.min = '0';
+      this.basinTimeSliderEl.max = '0';
+      this.basinTimeSliderEl.value = '0';
+      this.basinTimeSliderEl.disabled = true;
+      this.basinPlayBtn.disabled = true;
+      this.basinExtendBtn.disabled = true;
+      this.basinTimeLabelEl.textContent = '待機中';
+      this.basinTimeHudEl.textContent = 'L2 盆地・渓谷（32 km × 32 km · 親 L1 ネスティング待機中）';
+      return;
+    }
+    const lastIdx = frames.length - 1;
+    this.basinTimelineIndex = lastIdx;
+    this.basinTimeSliderEl.min = '0';
+    this.basinTimeSliderEl.max = String(lastIdx);
+    this.basinTimeSliderEl.value = String(lastIdx);
+    this.basinTimeSliderEl.disabled = frames.length < 2;
+    this.basinPlayBtn.disabled = frames.length < 2;
+    this.basinExtendBtn.disabled = !state.checkpoint;
+    this.basinExtendBtn.textContent = `＋1.0 Myr 進める (${state.timeMyr.toFixed(1)} → ${(state.timeMyr + 1.0).toFixed(1)} Myr)`;
+    this.basinTimeLabelEl.textContent = `${state.timeMyr.toFixed(2)} Myr`;
+    this.basinTimeHudEl.textContent = `地質年代: ${state.timeMyr.toFixed(2)} Myr · 親 L1 ネスティング整合済（フル解像度）`;
   }
 
   private refreshFieldOverlay(): void {
@@ -1202,6 +1372,15 @@ export class AppShell {
         this.statusEl.textContent = `計算中: ${p.stageId} (${pct}%)`;
       }
     });
+
+    this.worker.onBasinEpoch((frame) => {
+      if (this.viewMode !== 'basin') return;
+      const autoCam = !this.basinReceivedFirstPreview && !this.currentBasinState;
+      this.basinReceivedFirstPreview = true;
+      this.basinScene.updateEpochPreview(frame, BASIN_SPAN_KM, this.basinOverlayMode, autoCam);
+      this.basinTimeLabelEl.textContent = `${frame.timeMyr.toFixed(2)} Myr`;
+      this.basinTimeHudEl.textContent = `⏳ 地質時間発展中: ${frame.timeMyr.toFixed(2)} Myr（親 L1 ネスティング同期）`;
+    });
   }
 
   private invalidateCloseupTier(): void {
@@ -1222,12 +1401,14 @@ export class AppShell {
   }
 
   private invalidateBasinAndFieldTiers(): void {
+    this.stopBasinPlayback();
     this.currentBasinState = null;
     this.selectedBasinCol = null;
     this.selectedBasinRow = null;
     this.basinScene.clear();
     this.basinInspector.clear();
     this.basinDiagnosticsPanel.update(null);
+    this.syncBasinTimelineControls(null);
     this.invalidateFieldTier();
   }
 
@@ -1353,16 +1534,22 @@ export class AppShell {
 
   async generateBasin(): Promise<void> {
     if (!this.currentRegionState || this.selectedRegionCol === null || this.selectedRegionRow === null) return;
+    this.stopBasinPlayback();
     const genId = ++this.activeGenId;
     const resChoice = this.basinResolution;
     const centerCol = this.selectedRegionCol;
     const centerRow = this.selectedRegionRow;
+    this.basinReceivedFirstPreview = false;
 
     this.basinCancelBtn.disabled = false;
     this.basinGenerateBtn.disabled = true;
+    this.basinExtendBtn.disabled = true;
+    this.basinPlayBtn.disabled = true;
+    this.basinTimeSliderEl.disabled = true;
     this.fieldDrillBtn.disabled = true;
     this.basinProgressBarEl.style.width = '6%';
-    this.basinStatusEl.textContent = 'L2 盆地・渓谷地形を生成中...';
+    this.basinStatusEl.textContent = 'L2 地質時間発展（0 → 4.0 Myr）を計算中...';
+    this.basinTimeHudEl.textContent = '⏳ 地質時間発展を初期化中（親 L1 境界条件を読み込み）...';
 
     const req: BasinRequest = {
       centerCol,
@@ -1391,7 +1578,8 @@ export class AppShell {
       this.basinInspector.setPinned(null);
       this.basinDiagnosticsPanel.update(res.state.diagnostics);
       const colors = computeBasinOverlayColors(this.currentBasinState, standardFantasyProfile, this.basinOverlayMode);
-      this.basinScene.updateBasin(this.currentBasinState, colors);
+      this.basinScene.updateBasin(this.currentBasinState, colors, true);
+      this.syncBasinTimelineControls(this.currentBasinState);
       this.refreshBasinOverlay();
 
       const [scenicC, scenicR] = this.pickDefaultScenicBasinPoint(this.currentBasinState);
@@ -1399,7 +1587,7 @@ export class AppShell {
 
       const cellM = (res.state.cellSizeKm * 1000).toFixed(1);
       this.basinProgressBarEl.style.width = '100%';
-      this.basinStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${cellM} m/頂点)`;
+      this.basinStatusEl.textContent = `完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${resChoice}×${resChoice} · ${cellM} m/頂点 · ${res.state.timeMyr.toFixed(1)} Myr)`;
     } catch (err) {
       if (genId !== this.activeGenId) return;
       this.basinStatusEl.textContent = err instanceof Error ? err.message : String(err);
@@ -1407,6 +1595,88 @@ export class AppShell {
       if (genId === this.activeGenId) {
         this.basinCancelBtn.disabled = true;
         this.basinGenerateBtn.disabled = false;
+        this.basinExtendBtn.disabled = !this.currentBasinState?.checkpoint;
+        this.fieldDrillBtn.disabled = !(
+          this.currentBasinState &&
+          this.selectedBasinCol !== null &&
+          this.selectedBasinRow !== null
+        );
+      }
+    }
+  }
+
+  async extendBasinByOneMyr(): Promise<void> {
+    if (
+      !this.currentRegionState ||
+      !this.currentBasinState?.checkpoint ||
+      !this.currentBasinState.timeHistory ||
+      this.selectedRegionCol === null ||
+      this.selectedRegionRow === null
+    ) {
+      return;
+    }
+    this.stopBasinPlayback();
+    const genId = ++this.activeGenId;
+    const resChoice = this.currentBasinState.width === 1024 ? 1024 : 512;
+    const regimeLabel = this.basinExtendUplift ? '隆起継続' : '隆起停止・老齢化';
+
+    this.basinCancelBtn.disabled = false;
+    this.basinGenerateBtn.disabled = true;
+    this.basinExtendBtn.disabled = true;
+    this.basinPlayBtn.disabled = true;
+    this.basinTimeSliderEl.disabled = true;
+    this.fieldDrillBtn.disabled = true;
+    this.basinProgressBarEl.style.width = '10%';
+    this.basinStatusEl.textContent = `L2 時間延長中（+1.0 Myr · ${regimeLabel}）...`;
+
+    const req: BasinRequest = {
+      centerCol: this.currentBasinState.centerCol,
+      centerRow: this.currentBasinState.centerRow,
+      spanKm: BASIN_SPAN_KM,
+      resolution: resChoice,
+      haloCells: this.currentBasinState.checkpoint.haloCells,
+      seed: this.seed,
+    };
+
+    try {
+      const overrides = this.parameterPanel.getOverrides();
+      const res = await this.worker.extendBasinTime({
+        checkpoint: this.currentBasinState.checkpoint,
+        timeHistory: this.currentBasinState.timeHistory,
+        region: this.currentRegionState,
+        worldviewId: overrides.worldviewId,
+        physicsOverrides: overrides.physicsOverrides,
+        erosionOverrides: overrides.erosionOverrides,
+        basinRequest: req,
+        deltaMyr: 1.0,
+        upliftActive: this.basinExtendUplift,
+      });
+      if (genId !== this.activeGenId) return;
+
+      this.currentBasinState = res.state;
+      this.invalidateFieldTier();
+      this.updateBreadcrumbs();
+
+      this.basinDiagnosticsPanel.update(res.state.diagnostics);
+      const colors = computeBasinOverlayColors(this.currentBasinState, standardFantasyProfile, this.basinOverlayMode);
+      // Preserve current camera angle while watching the terrain evolve +1.0 Myr!
+      this.basinScene.updateBasin(this.currentBasinState, colors, false);
+      this.syncBasinTimelineControls(this.currentBasinState);
+      this.refreshBasinOverlay();
+      if (this.selectedBasinCol !== null && this.selectedBasinRow !== null) {
+        this.selectBasinPoint(this.selectedBasinCol, this.selectedBasinRow);
+      }
+
+      this.basinProgressBarEl.style.width = '100%';
+      this.basinStatusEl.textContent = `延長完了 (${(res.elapsedMs / 1000).toFixed(2)}s · ${res.state.timeMyr.toFixed(1)} Myr · ${regimeLabel})`;
+    } catch (err) {
+      if (genId !== this.activeGenId) return;
+      this.basinStatusEl.textContent = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (genId === this.activeGenId) {
+        this.basinCancelBtn.disabled = true;
+        this.basinGenerateBtn.disabled = false;
+        this.basinExtendBtn.disabled = !this.currentBasinState?.checkpoint;
         this.fieldDrillBtn.disabled = !(
           this.currentBasinState &&
           this.selectedBasinCol !== null &&
@@ -1440,8 +1710,33 @@ export class AppShell {
 
     try {
       const overrides = this.parameterPanel.getOverrides();
+      let sourceBasin = this.currentBasinState;
+      const hist = sourceBasin.timeHistory;
+      // If user scrubbed L2 timeline to a past epoch, finalize that exact epoch to full 62.5m before drilling to L3!
+      if (hist && this.basinTimelineIndex < hist.frames.length - 1 && this.currentRegionState) {
+        this.fieldStatusEl.textContent = `選択年代 (${hist.frames[this.basinTimelineIndex].timeMyr.toFixed(1)} Myr) を高解像度確定中...`;
+        const fin = await this.worker.finalizeBasinEpoch({
+          basin: sourceBasin,
+          region: this.currentRegionState,
+          worldviewId: overrides.worldviewId,
+          physicsOverrides: overrides.physicsOverrides,
+          erosionOverrides: overrides.erosionOverrides,
+          basinRequest: {
+            centerCol: sourceBasin.centerCol,
+            centerRow: sourceBasin.centerRow,
+            spanKm: sourceBasin.spanKm,
+            resolution: sourceBasin.width,
+            haloCells: sourceBasin.checkpoint?.haloCells ?? 64,
+            seed: this.seed,
+          },
+          frameIndex: this.basinTimelineIndex,
+        });
+        if (genId !== this.activeGenId) return;
+        sourceBasin = fin.state;
+      }
+
       const res = await this.worker.runField({
-        basin: this.currentBasinState,
+        basin: sourceBasin,
         worldviewId: overrides.worldviewId,
         physicsOverrides: overrides.physicsOverrides,
         erosionOverrides: overrides.erosionOverrides,

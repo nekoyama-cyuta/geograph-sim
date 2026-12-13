@@ -43,6 +43,8 @@ export class BasinInspector {
     const bedrock = state.bedrockMeters[idx];
     const sediment = state.sedimentMeters[idx];
     const elev = bedrock + sediment;
+    const cumUp = state.cumulativeUpliftMeters[idx] ?? 0;
+    const cumEro = state.cumulativeErosionMeters[idx] ?? 0;
     const waterDepth = state.waterDepthMeters[idx];
     const flow = state.flowAccum[idx];
     const qM3s = flow / 31.5576;
@@ -66,6 +68,8 @@ export class BasinInspector {
         <span class="ts-kv-val">東 ${xKm >= 0 ? '+' : ''}${xKm.toFixed(2)} km / 北 ${yKm >= 0 ? '+' : ''}${yKm.toFixed(2)} km</span>
         <span class="ts-kv-key">標高 (基盤+堆積)</span>
         <span class="ts-kv-val">${elev.toFixed(1)} m (+${sediment.toFixed(1)} m)</span>
+        <span class="ts-kv-key">累積隆起 / 累積侵食</span>
+        <span class="ts-kv-val">${cumUp >= 0 ? '+' : ''}${Math.round(cumUp)} m / -${Math.round(cumEro)} m</span>
         <span class="ts-kv-key">水深 / 推定川幅</span>
         <span class="ts-kv-val">${waterDepth > 0.05 ? `${waterDepth.toFixed(1)} m` : '0 m'} / ${riverWidthM > 0 ? `${Math.round(riverWidthM)} m` : '-'}</span>
         <span class="ts-kv-key">傾斜角 / 斜面日射</span>

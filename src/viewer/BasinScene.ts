@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { BasinGridState } from '../sim-core/basin/types';
+import type { BasinEpochPreviewFrame, BasinGridState } from '../sim-core/basin/types';
+import type { BasinOverlayMode } from './basinOverlays';
 
 export type BasinCellPickCallback = (cellIndex: number | null, isClick: boolean) => void;
 export type BasinCameraPreset = 'overhead' | 'valley';
@@ -15,12 +16,15 @@ export class BasinScene {
   private controls: OrbitControls | null = null;
 
   private terrainMesh: THREE.Mesh | null = null;
+  private previewMesh: THREE.Mesh | null = null;
   private skirtMesh: THREE.Mesh | null = null;
   private waterMesh: THREE.Mesh | null = null;
   private footprintLine: THREE.LineLoop | null = null;
   private footprintSpec: { centerCol: number; centerRow: number; spanKm: number } | null = null;
 
   private currentState: BasinGridState | null = null;
+  private currentPreview: { frame: BasinEpochPreviewFrame; spanKm: number; mode: BasinOverlayMode } | null = null;
+  private showingPreview = false;
   private exaggeration = 1.5; // L2 default 1.5x (slider 1.0x..5.0x)
   private waterVisible = true;
 
@@ -97,12 +101,20 @@ export class BasinScene {
 
   clear(): void {
     this.currentState = null;
+    this.currentPreview = null;
+    this.showingPreview = false;
     this.clearSelectionFootprint();
     if (this.terrainMesh) {
       this.scene.remove(this.terrainMesh);
       this.terrainMesh.geometry.dispose();
       (this.terrainMesh.material as THREE.Material).dispose();
       this.terrainMesh = null;
+    }
+    if (this.previewMesh) {
+      this.scene.remove(this.previewMesh);
+      this.previewMesh.geometry.dispose();
+      (this.previewMesh.material as THREE.Material).dispose();
+      this.previewMesh = null;
     }
     if (this.skirtMesh) {
       this.scene.remove(this.skirtMesh);
@@ -133,6 +145,9 @@ export class BasinScene {
 
   setExaggeration(factor: number): void {
     this.exaggeration = Math.max(1, Math.min(5, factor));
+    if (this.showingPreview && this.currentPreview) {
+      this.updateEpochPreview(this.currentPreview.frame, this.currentPreview.spanKm, this.currentPreview.mode, false);
+    }
     if (this.currentState && this.terrainMesh) {
       this.updateDisplacement();
       this.rebuildSkirt();
@@ -145,6 +160,158 @@ export class BasinScene {
         );
       }
     }
+  }
+
+  /**
+   * Renders a lightweight 256x256 geological epoch preview frame in <3ms (reusing GPU buffers)
+   * for live evolution playback and 60fps timeline scrubbing without disturbing the full-res mesh.
+   */
+  updateEpochPreview(
+    frame: BasinEpochPreviewFrame,
+    spanKm: number,
+    mode: BasinOverlayMode = 'normal',
+    autoFrameCamera = false,
+  ): void {
+    this.currentPreview = { frame, spanKm, mode };
+    this.showingPreview = true;
+    const S = frame.previewSize;
+    const count = S * S;
+
+    const existingCount =
+      (this.previewMesh?.geometry.getAttribute('position') as THREE.BufferAttribute | undefined)?.count ?? 0;
+    if (!this.previewMesh || existingCount !== count) {
+      if (this.previewMesh) {
+        this.scene.remove(this.previewMesh);
+        this.previewMesh.geometry.dispose();
+        (this.previewMesh.material as THREE.Material).dispose();
+      }
+      const geo = new THREE.PlaneGeometry(WORLD_SPAN, WORLD_SPAN, S - 1, S - 1);
+      geo.rotateX(-Math.PI / 2);
+      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+      const mat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.86,
+        metalness: 0.03,
+      });
+      this.previewMesh = new THREE.Mesh(geo, mat);
+      this.previewMesh.renderOrder = 1;
+      this.scene.add(this.previewMesh);
+    }
+
+    const scale = (WORLD_SPAN / (spanKm * 1000)) * this.exaggeration;
+    const cellM = Math.max(5, (spanKm * 1000) / Math.max(1, S - 1));
+    const inv2d = 1 / (2 * cellM);
+    const posAttr = this.previewMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.previewMesh.geometry.getAttribute('color') as THREE.BufferAttribute;
+    const pos = posAttr.array as Float32Array;
+    const col = colAttr.array as Float32Array;
+
+    let elevSum = 0;
+    let landCnt = 0;
+    for (let r = 0; r < S; r++) {
+      const rU = r > 0 ? r - 1 : 0;
+      const rD = r < S - 1 ? r + 1 : S - 1;
+      const rowOff = r * S;
+      for (let c = 0; c < S; c++) {
+        const i = rowOff + c;
+        const cL = c > 0 ? c - 1 : 0;
+        const cR = c < S - 1 ? c + 1 : S - 1;
+
+        const bed = frame.bedrockMeters[i];
+        const sed = frame.sedimentMeters[i];
+        const elev = bed + sed;
+        const wd = frame.waterDepthMeters[i];
+        const ero = frame.cumulativeErosionMeters[i];
+        pos[i * 3 + 1] = elev * scale;
+        if (elev > 0) { elevSum += elev; landCnt++; }
+
+        const eL = frame.bedrockMeters[rowOff + cL] + frame.sedimentMeters[rowOff + cL];
+        const eR = frame.bedrockMeters[rowOff + cR] + frame.sedimentMeters[rowOff + cR];
+        const eU = frame.bedrockMeters[rU * S + c] + frame.sedimentMeters[rU * S + c];
+        const eD = frame.bedrockMeters[rD * S + c] + frame.sedimentMeters[rD * S + c];
+        const dzdx = (eR - eL) * inv2d;
+        const dzdy = (eD - eU) * inv2d;
+        const slopeDeg = (Math.atan(Math.hypot(dzdx, dzdy)) * 180) / Math.PI;
+
+        let cr = 0.35, cg = 0.44, cb = 0.28;
+        if (elev <= 0) {
+          cr = 0.08; cg = 0.28; cb = 0.48;
+        } else if (mode === 'geological_budget') {
+          if (sed > 2.0 && sed >= ero * 0.25) {
+            const t = Math.min(1, sed / 35);
+            cr = 0.78 + (0.18 - 0.78) * t;
+            cg = 0.68 + (0.78 - 0.68) * t;
+            cb = 0.34 + (0.84 - 0.34) * t;
+          } else if (ero > 5.0) {
+            const t = Math.min(1, Math.log10(1 + ero / 25) / 1.45);
+            cr = 0.52 + (0.88 - 0.52) * t;
+            cg = 0.48 + (0.24 - 0.48) * t;
+            cb = 0.42 + (0.14 - 0.42) * t;
+          } else {
+            cr = 0.36; cg = 0.40; cb = 0.38;
+          }
+        } else if (mode === 'elevation') {
+          const t = Math.max(0, Math.min(1, elev / 2200));
+          cr = 0.20 + t * 0.68;
+          cg = 0.48 + (t < 0.5 ? t * 0.44 : (1 - t) * 0.44);
+          cb = 0.24 + (t > 0.75 ? (t - 0.75) * 2.8 : 0.08);
+        } else if (mode === 'slope') {
+          const t = Math.min(1, slopeDeg / 40);
+          cr = 0.18 + t * 0.76;
+          cg = 0.38 + (t < 0.5 ? t * 0.8 : (1 - t) * 0.6);
+          cb = 0.26 * (1 - t);
+        } else {
+          // Naturalistic earthy relief preview: rock ridges vs dark valleys vs warm flat alluvial plains
+          if (wd > 1.2) {
+            cr = 0.14; cg = 0.46; cb = 0.68;
+          } else if (slopeDeg > 20 || (slopeDeg > 13 && sed < 1.2)) {
+            const rockT = Math.min(1, (slopeDeg - 13) / 22);
+            cr = 0.42 + rockT * 0.14;
+            cg = 0.39 + rockT * 0.12;
+            cb = 0.34 + rockT * 0.10;
+          } else if (sed > 3.0 && slopeDeg < 6) {
+            const plainT = Math.min(1, sed / 18);
+            cr = 0.48 + plainT * 0.16;
+            cg = 0.46 + plainT * 0.10;
+            cb = 0.30 + plainT * 0.08;
+          } else {
+            // Aspect-shaded dark forest / dry sunlit grass
+            const sun = Math.max(-1, Math.min(1, -dzdy * 2.2));
+            const dry = Math.max(0, sun);
+            const shade = Math.max(0, -sun);
+            cr = 0.32 + dry * 0.24 - shade * 0.14;
+            cg = 0.41 + dry * 0.08 - shade * 0.15;
+            cb = 0.22 + dry * 0.10 - shade * 0.08;
+          }
+        }
+        col[i * 3] = cr;
+        col[i * 3 + 1] = cg;
+        col[i * 3 + 2] = cb;
+      }
+    }
+
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    this.previewMesh.geometry.computeVertexNormals();
+    this.previewMesh.visible = true;
+    if (this.terrainMesh) this.terrainMesh.visible = false;
+    if (this.skirtMesh) this.skirtMesh.visible = false;
+    if (this.waterMesh) this.waterMesh.visible = false;
+
+    if (autoFrameCamera && this.controls) {
+      const meanY = (landCnt > 0 ? elevSum / landCnt : 200) * scale;
+      this.camera.position.set(0.0, meanY + 1.15, 1.72);
+      this.controls.target.set(0, meanY, 0);
+      this.controls.update();
+    }
+  }
+
+  restoreFullBasin(): void {
+    this.showingPreview = false;
+    if (this.previewMesh) this.previewMesh.visible = false;
+    if (this.terrainMesh) this.terrainMesh.visible = true;
+    if (this.skirtMesh) this.skirtMesh.visible = true;
+    if (this.waterMesh) this.waterMesh.visible = this.waterVisible;
   }
 
   clearSelectionFootprint(): void {
@@ -287,8 +454,10 @@ export class BasinScene {
     this.controls.update();
   }
 
-  updateBasin(state: BasinGridState, colors: Float32Array): void {
+  updateBasin(state: BasinGridState, colors: Float32Array, resetCamera = true): void {
     this.currentState = state;
+    this.showingPreview = false;
+    if (this.previewMesh) this.previewMesh.visible = false;
     const W = state.width;
     const H = state.height;
 
@@ -316,11 +485,14 @@ export class BasinScene {
       this.scene.add(this.terrainMesh);
     }
 
+    this.terrainMesh.visible = true;
     this.updateDisplacement();
     this.updateVertexColors(colors);
     this.rebuildSkirt();
     this.rebuildWaterSurface();
-    this.setCameraPreset('overhead');
+    if (resetCamera) {
+      this.setCameraPreset('overhead');
+    }
   }
 
   updateVertexColors(colors: Float32Array): void {

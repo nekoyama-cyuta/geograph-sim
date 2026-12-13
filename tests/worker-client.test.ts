@@ -272,4 +272,96 @@ describe('SimWorkerClient race and cancellation safety (Review Focus #2)', () =>
     expect(res.elapsedMs).toBe(199);
     client.dispose();
   });
+
+  it('streams basinEpoch live preview frames and supports extendBasinTime & finalizeBasinEpoch with requestId gating', async () => {
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    const client = createSimWorkerClient();
+    const regReq: RegionRequest = {
+      centerCol: 0, centerRow: 0, centerCellIndex: 0, centerLat: 0.3, centerLon: 0.4,
+      spanKm: 512, resolution: 64, haloCells: 8, seed: 't-1',
+    } as unknown as RegionRequest;
+    const region = createEmptyRegionState(regReq);
+    const basinReq: BasinRequest = {
+      centerCol: 32, centerRow: 32, spanKm: 32, resolution: 64, haloCells: 8, seed: 't-1',
+    };
+
+    const receivedEpochs: number[] = [];
+    const unsub = client.onBasinEpoch((frame) => receivedEpochs.push(frame.timeMyr));
+
+    const pRun = client.runBasin({
+      region,
+      worldviewId: 'standard-fantasy',
+      basinRequest: basinReq,
+    });
+    const w1 = MockWorker.instances[0];
+    w1.emitMessage({
+      type: 'basinEpoch',
+      requestId: 1,
+      frame: {
+        timeMyr: 1.5,
+        previewSize: 16,
+        bedrockMeters: new Float32Array(256),
+        sedimentMeters: new Float32Array(256),
+        waterDepthMeters: new Float32Array(256),
+        cumulativeErosionMeters: new Float32Array(256),
+      },
+    });
+    // Stale requestId epoch must be ignored
+    w1.emitMessage({
+      type: 'basinEpoch',
+      requestId: 99,
+      frame: {
+        timeMyr: 9.9,
+        previewSize: 16,
+        bedrockMeters: new Float32Array(256),
+        sedimentMeters: new Float32Array(256),
+        waterDepthMeters: new Float32Array(256),
+        cumulativeErosionMeters: new Float32Array(256),
+      },
+    });
+    const baseState = createEmptyBasinState(basinReq, 0.3, 0.4);
+    baseState.timeMyr = 4.0;
+    w1.emitMessage({ type: 'basinComplete', requestId: 1, state: baseState, elapsedMs: 120 });
+    await pRun;
+    expect(receivedEpochs).toEqual([1.5]);
+
+    const pExt = client.extendBasinTime({
+      checkpoint: {
+        paddedSize: 80,
+        haloCells: 8,
+        timeMyr: 4.0,
+        bedrockMeters: new Float32Array(6400),
+        sedimentMeters: new Float32Array(6400),
+        cumulativeUpliftMeters: new Float32Array(6400),
+        cumulativeErosionMeters: new Float32Array(6400),
+      },
+      timeHistory: { previewSize: 16, frames: [] },
+      region,
+      worldviewId: 'standard-fantasy',
+      basinRequest: basinReq,
+      deltaMyr: 1.0,
+      upliftActive: false,
+    });
+    const extState = createEmptyBasinState(basinReq, 0.3, 0.4);
+    extState.timeMyr = 5.0;
+    w1.emitMessage({ type: 'basinComplete', requestId: 2, state: extState, elapsedMs: 95 });
+    const extRes = await pExt;
+    expect(extRes.state.timeMyr).toBeCloseTo(5.0, 2);
+
+    const pFin = client.finalizeBasinEpoch({
+      basin: extState,
+      region,
+      worldviewId: 'standard-fantasy',
+      basinRequest: basinReq,
+      frameIndex: 0,
+    });
+    const finState = createEmptyBasinState(basinReq, 0.3, 0.4);
+    finState.timeMyr = 1.5;
+    w1.emitMessage({ type: 'basinComplete', requestId: 3, state: finState, elapsedMs: 55 });
+    const finRes = await pFin;
+    expect(finRes.state.timeMyr).toBeCloseTo(1.5, 2);
+
+    unsub();
+    client.dispose();
+  });
 });

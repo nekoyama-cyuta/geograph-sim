@@ -1,4 +1,10 @@
-import type { BasinGridState, BasinRequest } from '../sim-core/basin/types';
+import type {
+  BasinEpochPreviewFrame,
+  BasinEvolutionCheckpoint,
+  BasinGridState,
+  BasinRequest,
+  BasinTimeHistory,
+} from '../sim-core/basin/types';
 import type { FieldGridState, FieldRequest } from '../sim-core/field/types';
 import type { PipelineProgress } from '../sim-core/pipeline/planetPipeline';
 import type { RegionGridState, RegionRequest } from '../sim-core/region/types';
@@ -9,6 +15,8 @@ import type {
   PlanetRunParams,
 } from '../sim-core/worldview/types';
 import type {
+  WorkerExtendBasinTimeRequest,
+  WorkerFinalizeBasinEpochRequest,
   WorkerResponseMessage,
   WorkerRunBasinRequest,
   WorkerRunCloseupRequest,
@@ -59,6 +67,26 @@ export interface SimWorkerClient {
     erosionOverrides?: Partial<ErosionConfig>;
     basinRequest: BasinRequest;
   }): Promise<WorkerBasinResult>;
+  extendBasinTime(args: {
+    checkpoint: BasinEvolutionCheckpoint;
+    timeHistory: BasinTimeHistory;
+    region: RegionGridState;
+    worldviewId: string;
+    physicsOverrides?: Partial<PlanetPhysicsConfig>;
+    erosionOverrides?: Partial<ErosionConfig>;
+    basinRequest: BasinRequest;
+    deltaMyr: number;
+    upliftActive: boolean;
+  }): Promise<WorkerBasinResult>;
+  finalizeBasinEpoch(args: {
+    basin: BasinGridState;
+    region: RegionGridState;
+    worldviewId: string;
+    physicsOverrides?: Partial<PlanetPhysicsConfig>;
+    erosionOverrides?: Partial<ErosionConfig>;
+    basinRequest: BasinRequest;
+    frameIndex: number;
+  }): Promise<WorkerBasinResult>;
   runField(args: {
     basin: BasinGridState;
     worldviewId: string;
@@ -75,6 +103,7 @@ export interface SimWorkerClient {
   }): Promise<WorkerFieldResult>;
   cancel(): void;
   onProgress(cb: (progress: PipelineProgress) => void): () => void;
+  onBasinEpoch(cb: (frame: BasinEpochPreviewFrame) => void): () => void;
   dispose(): void;
 }
 
@@ -85,6 +114,7 @@ export function createSimWorkerClient(): SimWorkerClient {
   let pendingResolve: ((res: unknown) => void) | null = null;
   let pendingReject: ((err: Error) => void) | null = null;
   const progressListeners = new Set<(p: PipelineProgress) => void>();
+  const basinEpochListeners = new Set<(frame: BasinEpochPreviewFrame) => void>();
 
   const spawnWorker = (): Worker => {
     const w = new Worker(new URL('./sim.worker.ts', import.meta.url), { type: 'module' });
@@ -96,6 +126,8 @@ export function createSimWorkerClient(): SimWorkerClient {
       }
       if (msg.type === 'progress') {
         for (const cb of progressListeners) cb(msg.progress);
+      } else if (msg.type === 'basinEpoch') {
+        for (const cb of basinEpochListeners) cb(msg.frame);
       } else if (msg.type === 'complete') {
         const resolve = pendingResolve;
         pendingResolve = null;
@@ -247,6 +279,64 @@ export function createSimWorkerClient(): SimWorkerClient {
       });
     },
 
+    extendBasinTime(args) {
+      if (pendingReject) {
+        resetWorker();
+      }
+      if (!worker) {
+        worker = spawnWorker();
+      }
+      const reqId = nextRequestId++;
+      currentRequestId = reqId;
+
+      return new Promise<WorkerBasinResult>((resolve, reject) => {
+        pendingResolve = resolve as (res: unknown) => void;
+        pendingReject = reject;
+        const req: WorkerExtendBasinTimeRequest = {
+          type: 'extendBasinTime',
+          requestId: reqId,
+          checkpoint: args.checkpoint,
+          timeHistory: args.timeHistory,
+          region: args.region,
+          worldviewId: args.worldviewId,
+          physicsOverrides: args.physicsOverrides,
+          erosionOverrides: args.erosionOverrides,
+          basinRequest: args.basinRequest,
+          deltaMyr: args.deltaMyr,
+          upliftActive: args.upliftActive,
+        };
+        worker!.postMessage(req);
+      });
+    },
+
+    finalizeBasinEpoch(args) {
+      if (pendingReject) {
+        resetWorker();
+      }
+      if (!worker) {
+        worker = spawnWorker();
+      }
+      const reqId = nextRequestId++;
+      currentRequestId = reqId;
+
+      return new Promise<WorkerBasinResult>((resolve, reject) => {
+        pendingResolve = resolve as (res: unknown) => void;
+        pendingReject = reject;
+        const req: WorkerFinalizeBasinEpochRequest = {
+          type: 'finalizeBasinEpoch',
+          requestId: reqId,
+          basin: args.basin,
+          region: args.region,
+          worldviewId: args.worldviewId,
+          physicsOverrides: args.physicsOverrides,
+          erosionOverrides: args.erosionOverrides,
+          basinRequest: args.basinRequest,
+          frameIndex: args.frameIndex,
+        };
+        worker!.postMessage(req);
+      });
+    },
+
     runField(args) {
       if (pendingReject) {
         resetWorker();
@@ -312,8 +402,14 @@ export function createSimWorkerClient(): SimWorkerClient {
       return () => progressListeners.delete(cb);
     },
 
+    onBasinEpoch(cb) {
+      basinEpochListeners.add(cb);
+      return () => basinEpochListeners.delete(cb);
+    },
+
     dispose() {
       progressListeners.clear();
+      basinEpochListeners.clear();
       currentRequestId = 0;
       resetWorker();
     },
