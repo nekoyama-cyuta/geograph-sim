@@ -20,6 +20,11 @@ export class RegionInspector {
     this.pinnedCell = cellIndex;
   }
 
+  clear(): void {
+    this.pinnedCell = null;
+    this.el.innerHTML = `<div class="ts-section-title">L1 地点インスペクター</div><div class="ts-status">地方地形にカーソルを合わせるかクリックして調査</div>`;
+  }
+
   update(
     state: RegionGridState | null,
     profile: WorldviewProfile,

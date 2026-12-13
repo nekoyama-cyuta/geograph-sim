@@ -16,6 +16,8 @@ export class RegionScene {
   private terrainMesh: THREE.Mesh | null = null;
   private skirtMesh: THREE.Mesh | null = null;
   private oceanMesh: THREE.Mesh | null = null;
+  private footprintLine: THREE.LineLoop | null = null;
+  private footprintSpec: { centerCol: number; centerRow: number; spanKm: number } | null = null;
 
   private currentState: RegionGridState | null = null;
   private exaggeration = 4;
@@ -26,6 +28,7 @@ export class RegionScene {
   private pickCallback: RegionCellPickCallback | null = null;
 
   private animFrameId = 0;
+  private active = false;
   private resizeObserver: ResizeObserver | null = null;
 
   constructor() {
@@ -86,7 +89,40 @@ export class RegionScene {
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('pointerup', this.onPointerUp);
 
-    this.animate();
+    if (this.active) {
+      this.animate();
+    }
+  }
+
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (active) {
+      this.handleResize();
+      if (this.animFrameId === 0 && this.renderer) {
+        this.animate();
+      }
+    } else if (this.animFrameId !== 0) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = 0;
+    }
+  }
+
+  clear(): void {
+    this.currentState = null;
+    this.clearSelectionFootprint();
+    if (this.terrainMesh) {
+      this.scene.remove(this.terrainMesh);
+      this.terrainMesh.geometry.dispose();
+      (this.terrainMesh.material as THREE.Material).dispose();
+      this.terrainMesh = null;
+    }
+    if (this.skirtMesh) {
+      this.scene.remove(this.skirtMesh);
+      this.skirtMesh.geometry.dispose();
+      (this.skirtMesh.material as THREE.Material).dispose();
+      this.skirtMesh = null;
+    }
   }
 
   onCellPick(cb: RegionCellPickCallback): void {
@@ -106,7 +142,76 @@ export class RegionScene {
     if (this.currentState && this.terrainMesh) {
       this.updateDisplacement();
       this.rebuildSkirt();
+      if (this.footprintSpec) {
+        this.setSelectionFootprint(
+          this.footprintSpec.centerCol,
+          this.footprintSpec.centerRow,
+          this.footprintSpec.spanKm,
+        );
+      }
     }
+  }
+
+  clearSelectionFootprint(): void {
+    this.footprintSpec = null;
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+  }
+
+  setSelectionFootprint(centerCol: number, centerRow: number, spanKm: number): void {
+    this.footprintSpec = { centerCol, centerRow, spanKm };
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+    if (!this.currentState) return;
+
+    const state = this.currentState;
+    const W = state.width;
+    const H = state.height;
+    const scale = this.getHeightScale();
+    const halfWorld = WORLD_SPAN * 0.5;
+    const halfSpanCells = (spanKm * 0.5) / Math.max(0.05, state.cellSizeKm);
+
+    const cMin = Math.max(0, centerCol - halfSpanCells);
+    const cMax = Math.min(W - 1, centerCol + halfSpanCells);
+    const rMin = Math.max(0, centerRow - halfSpanCells);
+    const rMax = Math.min(H - 1, centerRow + halfSpanCells);
+
+    const samplePoint = (cf: number, rf: number): THREE.Vector3 => {
+      const c = Math.max(0, Math.min(W - 1, Math.round(cf)));
+      const r = Math.max(0, Math.min(H - 1, Math.round(rf)));
+      const idx = r * W + c;
+      const elev = Math.max(0, state.bedrockMeters[idx] + state.sedimentMeters[idx]);
+      const x = (cf / (W - 1)) * WORLD_SPAN - halfWorld;
+      const z = (rf / (H - 1)) * WORLD_SPAN - halfWorld;
+      const y = elev * scale + 0.006;
+      return new THREE.Vector3(x, y, z);
+    };
+
+    const segs = 24;
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMin + ((cMax - cMin) * i) / segs, rMin));
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMax, rMin + ((rMax - rMin) * i) / segs));
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMax - ((cMax - cMin) * i) / segs, rMax));
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMin, rMax - ((rMax - rMin) * i) / segs));
+
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({
+      color: '#38f2ff',
+      transparent: true,
+      opacity: 0.95,
+      depthTest: true,
+    });
+    this.footprintLine = new THREE.LineLoop(geo, mat);
+    this.footprintLine.renderOrder = 4;
+    this.scene.add(this.footprintLine);
   }
 
   updateRegion(state: RegionGridState, colors: Float32Array): void {
@@ -201,15 +306,14 @@ export class RegionScene {
       verts.push(bx, by, bz, bx, baseY, bz, ax, baseY, az);
     };
 
-    // North, South, West, East borders (clamped next index prevents open corner gap at W=1024)
-    const step = W > 512 ? 2 : 1;
-    for (let c = 0; c < W - 1; c += step) {
-      const nextC = Math.min(W - 1, c + step);
+    // North, South, West, East borders (step = 1 seals every perimeter vertex cleanly even at W=1024)
+    for (let c = 0; c < W - 1; c++) {
+      const nextC = c + 1;
       pushQuad(nextC, c); // North edge
       pushQuad((H - 1) * W + c, (H - 1) * W + nextC); // South edge
     }
-    for (let r = 0; r < H - 1; r += step) {
-      const nextR = Math.min(H - 1, r + step);
+    for (let r = 0; r < H - 1; r++) {
+      const nextR = r + 1;
       pushQuad(r * W, nextR * W); // West edge
       pushQuad(nextR * W + (W - 1), r * W + (W - 1)); // East edge
     }
@@ -239,8 +343,10 @@ export class RegionScene {
   private pickCellFromEvent(event: PointerEvent): number | null {
     if (!this.renderer || !this.currentState) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    const rw = Math.max(1, rect.width);
+    const rh = Math.max(1, rect.height);
+    this.pointerNdc.x = ((event.clientX - rect.left) / rw) * 2 - 1;
+    this.pointerNdc.y = -((event.clientY - rect.top) / rh) * 2 + 1;
 
     // Fast O(W+H) heightfield raymarch against bedrock+sediment (instant even at 1024x1024 = 2M tris)
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
@@ -336,6 +442,10 @@ export class RegionScene {
   };
 
   private animate = (): void => {
+    if (!this.active) {
+      this.animFrameId = 0;
+      return;
+    }
     this.animFrameId = requestAnimationFrame(this.animate);
     this.controls?.update();
     if (this.renderer) {
@@ -344,8 +454,17 @@ export class RegionScene {
   };
 
   dispose(): void {
+    this.active = false;
     cancelAnimationFrame(this.animFrameId);
+    this.animFrameId = 0;
     this.resizeObserver?.disconnect();
+    this.clear();
+    if (this.oceanMesh) {
+      this.scene.remove(this.oceanMesh);
+      this.oceanMesh.geometry.dispose();
+      (this.oceanMesh.material as THREE.Material).dispose();
+      this.oceanMesh = null;
+    }
     if (this.renderer) {
       const dom = this.renderer.domElement;
       dom.removeEventListener('pointermove', this.onPointerMove);

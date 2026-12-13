@@ -348,7 +348,27 @@ export class PlanetScene {
     }
   };
 
+  private active = true;
+
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (active) {
+      this.handleResize();
+      if (this.animFrameId === 0 && this.renderer) {
+        this.animate();
+      }
+    } else if (this.animFrameId !== 0) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = 0;
+    }
+  }
+
   private animate = (): void => {
+    if (!this.active) {
+      this.animFrameId = 0;
+      return;
+    }
     this.animFrameId = requestAnimationFrame(this.animate);
     this.controls?.update();
     if (this.renderer) {
