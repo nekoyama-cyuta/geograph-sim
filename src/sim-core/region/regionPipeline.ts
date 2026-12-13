@@ -1,11 +1,20 @@
+import {
+  buildDownsampledEvolutionGrid,
+  createEvolutionScratch,
+  downsampleEvolutionSnapshot,
+  extractParentStaticFields,
+  prolongIntoEvolutionGrid,
+  stepGeologicalEpoch,
+  type EvolutionGrid,
+} from '../geology/landscapeEvolution';
+import type { RegionTimeHistory, TectonicHistoryFrame } from '../geology/nestingLbc';
+import { createTectonicForcingSampler } from '../geology/tectonicForcing';
 import { PipelineCancelledError } from '../pipeline/planetPipeline';
 import type { GeodesicGrid, PlanetGridState, WorldviewProfile } from '../worldview/types';
 import { computeRegionClimateAndBiomes } from './regionClimateBiome';
 import { computeRegionDiagnostics } from './regionDiagnostics';
-import { applyDropletErosion, applyRegionFluvialAndThermalErosion } from './regionErosion';
 import { computeRegionHydrology } from './regionHydrology';
 import { projectPlanetToRegionWorkGrid } from './regionProjection';
-import { applyRegionStructuralRelief } from './regionRelief';
 import { createEmptyRegionState, type RegionGridState, type RegionRequest } from './types';
 
 export interface RegionPipelineProgress {
@@ -53,35 +62,158 @@ export function runRegionPipeline(
   options.onProgress?.({ stageId: 'region.projection', progress01: 0.1 });
   const work = projectPlanetToRegionWorkGrid(grid, planet, req);
 
-  checkCancel('region.relief');
-  options.onProgress?.({ stageId: 'region.relief', progress01: 0.25 });
-  applyRegionStructuralRelief(work, profile, req.seed);
+  // Prepare continuous shared tectonic/lithology forcing + subtle t=0 micro-seed
+  checkCancel('region.tectonic_seed');
+  options.onProgress?.({ stageId: 'region.tectonic_seed', progress01: 0.2 });
+  const sampler = createTectonicForcingSampler(req.seed, work.radiusKm, profile);
+  const P = work.paddedSize;
+  const H = work.haloCells;
+  const R = work.resolution;
 
-  checkCancel('region.droplet_erosion');
-  options.onProgress?.({ stageId: 'region.droplet_erosion', progress01: 0.42 });
-  // Spec §3: 120,000 droplets at 512, ~260,000 droplets at 1024 (scales smoothly for smaller test grids)
-  const dropletCount = Math.max(
-    4000,
-    Math.round(120000 * Math.pow(work.resolution / 512, 1.12)),
+  const baseHardness = new Float32Array(work.hardness);
+  const baseUpliftRate = new Float32Array(work.upliftRate);
+  const strataLayer = new Float32Array(work.cellCount).fill(0.5);
+  const waterDepthMeters = new Float32Array(work.cellCount);
+  const cumulativeUpliftMeters = new Float32Array(work.cellCount);
+  const cumulativeErosionMeters = new Float32Array(work.cellCount);
+
+  for (let i = 0; i < work.cellCount; i++) {
+    const e = work.bedrockMeters[i] + work.sedimentMeters[i];
+    let delta = sampler.sampleInitialMicroSeedM(work.nx[i], work.ny[i], work.nz[i], e);
+    const corr = work.riverCorridorMask[i];
+    if (corr > 0.01 && e > 0) {
+      if (delta > 0) delta *= 1 - 0.85 * corr;
+      delta -= corr * 45 * Math.min(1, e / 180);
+    }
+    work.bedrockMeters[i] += delta;
+    if (work.sedimentMeters[i] < 0) work.sedimentMeters[i] = 0;
+  }
+
+  const fullEvo: EvolutionGrid = {
+    size: P,
+    haloCells: H,
+    spanKm: work.spanKm,
+    cellSizeKm: work.cellSizeKm,
+    radiusKm: work.radiusKm,
+    seed: req.seed,
+    nx: work.nx,
+    ny: work.ny,
+    nz: work.nz,
+    bedrockMeters: work.bedrockMeters,
+    sedimentMeters: work.sedimentMeters,
+    rockType: work.rockType,
+    baseHardness,
+    hardness: work.hardness,
+    strataLayer,
+    volcanism: work.volcanism,
+    baseUpliftRate,
+    upliftRate: work.upliftRate,
+    precipMmYr: work.precipMmYr,
+    tempC: work.tempC,
+    boundaryInflow: work.boundaryInflow,
+    inletMask: work.inletMask,
+    flowAccum: work.flowAccum,
+    waterDepthMeters,
+    cumulativeUpliftMeters,
+    cumulativeErosionMeters,
+  };
+
+  // Coupled multi-grid geological time evolution: 0.0 -> 4.0 Myr, recording L1TimeHistory for L2 nesting
+  checkCancel('region.time_evolution');
+  options.onProgress?.({ stageId: 'region.time_evolution', progress01: 0.35 });
+
+  const historyFrames: TectonicHistoryFrame[] = [];
+  const paddedSpanKm = work.cellSizeKm * (P - 1);
+  const totalTimeMyr = 4.0;
+  const historySize = P >= 480 ? 160 : Math.min(80, P);
+  let staticFields = extractParentStaticFields(
+    P === historySize ? fullEvo : buildDownsampledEvolutionGrid(fullEvo, historySize, Math.max(2, Math.round(H * (historySize / P)))),
+    work.centerLat,
+    work.centerLon,
   );
-  applyDropletErosion(work, profile, req.seed, dropletCount);
 
-  checkCancel('region.fluvial_erosion');
-  options.onProgress?.({ stageId: 'region.fluvial_erosion', progress01: 0.65 });
-  applyRegionFluvialAndThermalErosion(work, profile, req.seed);
+  if (P >= 480) {
+    // Stage 1: 160x160 (0.0 -> 2.0 Myr, 16 steps x 0.125 Myr)
+    const c1Halo = Math.max(4, Math.round(H * (160 / P)));
+    const coarse1 = buildDownsampledEvolutionGrid(fullEvo, 160, c1Halo);
+    staticFields = extractParentStaticFields(coarse1, work.centerLat, work.centerLon);
+    historyFrames.push(downsampleEvolutionSnapshot(coarse1, historySize, 0.0));
+
+    const scratch1 = createEvolutionScratch(160);
+    let curT = 0;
+    for (let s = 1; s <= 16; s++) {
+      stepGeologicalEpoch(coarse1, scratch1, sampler, profile, 0.125, true);
+      curT += 0.125;
+      if (s % 4 === 0) {
+        historyFrames.push(downsampleEvolutionSnapshot(coarse1, historySize, Number(curT.toFixed(3))));
+      }
+    }
+
+    checkCancel('region.time_evolution.mid');
+    options.onProgress?.({ stageId: 'region.time_evolution', progress01: 0.54 });
+
+    // Stage 2: 320x320 (2.0 -> 3.0 Myr, 8 steps x 0.125 Myr)
+    const c2Halo = Math.max(8, Math.round(H * (320 / P)));
+    const coarse2 = buildDownsampledEvolutionGrid(fullEvo, 320, c2Halo);
+    prolongIntoEvolutionGrid(coarse1, coarse2, sampler, 0.32);
+    const scratch2 = createEvolutionScratch(320);
+    for (let s = 1; s <= 8; s++) {
+      stepGeologicalEpoch(coarse2, scratch2, sampler, profile, 0.125, true);
+      curT += 0.125;
+      if (s % 4 === 0) {
+        historyFrames.push(downsampleEvolutionSnapshot(coarse2, historySize, Number(curT.toFixed(3))));
+      }
+    }
+
+    checkCancel('region.time_evolution.fine');
+    options.onProgress?.({ stageId: 'region.time_evolution', progress01: 0.72 });
+
+    // Stage 3: Full resolution (640x640 or 1152x1152, 3.0 -> 4.0 Myr)
+    prolongIntoEvolutionGrid(coarse2, fullEvo, sampler, 0.22);
+    const fineSteps = P > 800 ? 3 : 4;
+    const fineDt = (totalTimeMyr - curT) / fineSteps;
+    const scratchFine = createEvolutionScratch(P);
+    const midFine = Math.floor(fineSteps / 2);
+    for (let s = 1; s <= fineSteps; s++) {
+      stepGeologicalEpoch(fullEvo, scratchFine, sampler, profile, fineDt, true);
+      curT += fineDt;
+      if (s === midFine || s === fineSteps) {
+        historyFrames.push(downsampleEvolutionSnapshot(fullEvo, historySize, Number(curT.toFixed(3))));
+      }
+    }
+  } else {
+    // Fast single-grid evolution for smaller unit-test grids
+    historyFrames.push(downsampleEvolutionSnapshot(fullEvo, historySize, 0.0));
+    const scratch = createEvolutionScratch(P);
+    const steps = 16;
+    const dt = totalTimeMyr / steps;
+    let curT = 0;
+    for (let s = 1; s <= steps; s++) {
+      stepGeologicalEpoch(fullEvo, scratch, sampler, profile, dt, true);
+      curT += dt;
+      if (s % 2 === 0) {
+        historyFrames.push(downsampleEvolutionSnapshot(fullEvo, historySize, Number(curT.toFixed(3))));
+      }
+    }
+  }
+
+  const timeHistory: RegionTimeHistory = {
+    historySize,
+    paddedSpanKm,
+    totalTimeMyr,
+    upliftScale: 1.0,
+    frames: historyFrames,
+    staticFields,
+  };
 
   checkCancel('region.hydrology_biome');
-  options.onProgress?.({ stageId: 'region.hydrology_biome', progress01: 0.85 });
-  // Final consistent hydrology + local climate + 17-biome classification
+  options.onProgress?.({ stageId: 'region.hydrology_biome', progress01: 0.88 });
   computeRegionHydrology(work, profile);
   computeRegionClimateAndBiomes(work, profile);
 
   checkCancel('region.crop_diagnostics');
-  options.onProgress?.({ stageId: 'region.crop_diagnostics', progress01: 0.95 });
+  options.onProgress?.({ stageId: 'region.crop_diagnostics', progress01: 0.96 });
   const state = createEmptyRegionState(req);
-  const P = work.paddedSize;
-  const H = work.haloCells;
-  const R = work.resolution;
 
   state.bedrockMeters.set(cropFloat32(work.bedrockMeters, P, H, R));
   state.sedimentMeters.set(cropFloat32(work.sedimentMeters, P, H, R));
@@ -99,6 +231,7 @@ export function runRegionPipeline(
   state.soilMoisture.set(cropFloat32(work.soilMoisture, P, H, R));
   state.slopeRad.set(cropFloat32(work.slopeRad, P, H, R));
   state.biomeId.set(cropUint8(work.biomeId, P, H, R));
+  state.timeHistory = timeHistory;
 
   const croppedBaseline = cropFloat32(work.baselineL0Elev, P, H, R);
   state.diagnostics = computeRegionDiagnostics(state, croppedBaseline, profile);

@@ -5,6 +5,7 @@ export type BasinOverlayMode =
   | 'normal'
   | 'elevation'
   | 'strata'
+  | 'geological_budget'
   | 'temperature'
   | 'precipitation'
   | 'hydrology'
@@ -15,6 +16,7 @@ export const BASIN_OVERLAY_LABELS: ReadonlyArray<{ id: BasinOverlayMode; label: 
   { id: 'normal', label: '通常（地表被覆＋水面）' },
   { id: 'elevation', label: '標高（ヒプソメトリ）' },
   { id: 'strata', label: '地層・岩質＆有効硬さ' },
+  { id: 'geological_budget', label: '地質収支（侵食／堆積厚）' },
   { id: 'temperature', label: '気温（微気候）' },
   { id: 'precipitation', label: '降水量（局所雨陰）' },
   { id: 'hydrology', label: '河川・水深・流域' },
@@ -171,6 +173,24 @@ export function computeBasinOverlayColors(
         Math.min(1, base[1] * shade),
         Math.min(1, base[2] * shade * (2 - warmTint)),
       ];
+    } else if (mode === 'geological_budget') {
+      if (elev <= 0) {
+        rgb = [0.06, 0.14, 0.26];
+      } else {
+        const ero = state.cumulativeErosionMeters[i] ?? 0;
+        const sed = state.sedimentMeters[i] ?? 0;
+        if (sed > 2.0 && sed >= ero * 0.25) {
+          // Thick alluvial plain / piedmont fan deposition: warm golden sand -> bright cyan-teal deep basin fill
+          const t = Math.min(1, sed / 35);
+          rgb = lerpRgb([0.78, 0.68, 0.34], [0.18, 0.78, 0.84], t);
+        } else if (ero > 5.0) {
+          // Active mountain exhumation / deep canyon incision: ochre -> fiery orange-red
+          const t = Math.min(1, Math.log10(1 + ero / 25) / 1.45);
+          rgb = lerpRgb([0.52, 0.48, 0.42], [0.88, 0.24, 0.14], t);
+        } else {
+          rgb = [0.36, 0.40, 0.38];
+        }
+      }
     } else if (mode === 'temperature') {
       rgb = sampleRamp(TEMP_STOPS, state.tempC[i]);
     } else if (mode === 'precipitation') {
@@ -224,31 +244,39 @@ export function computeBasinOverlayColors(
       const sLayer = state.strataLayer[i];
       const bandShade = 0.76 + sLayer * 0.42;
 
-      // Per-layer physically motivated albedo colors with strata & sediment depth nuance
-      const sedTint = Math.min(1, state.sedimentMeters[i] / 12);
+      // Per-layer physically motivated satellite-like earthy colors (rock crags, dark shaded forest, warm alluvial plains)
+      const sedTint = Math.min(1, state.sedimentMeters[i] / 18);
+      const asp = state.solarAspect[i];
+      const moist = state.soilMoisture[i];
+      const drySun = Math.max(0, Math.min(1, (asp * 0.55 + 0.35) * (1 - moist * 0.72)));
+      const shadeRich = Math.max(0, Math.min(1, -asp * 0.55 + moist * 0.45));
       const strataContrast = 0.88 + sLayer * 0.24;
+
       const bedCol: [number, number, number] = [
-        Math.min(1, rockBase[0] * bandShade),
-        Math.min(1, rockBase[1] * bandShade),
-        Math.min(1, rockBase[2] * bandShade),
+        Math.min(1, rockBase[0] * bandShade * 0.94),
+        Math.min(1, rockBase[1] * bandShade * 0.91),
+        Math.min(1, rockBase[2] * bandShade * 0.86),
       ];
       const talCol: [number, number, number] = [
-        rockBase[0] * 0.82 + 0.08,
-        rockBase[1] * 0.80 + 0.07,
-        rockBase[2] * 0.76 + 0.06,
+        rockBase[0] * 0.76 + 0.14,
+        rockBase[1] * 0.72 + 0.12,
+        rockBase[2] * 0.66 + 0.08,
       ];
       const grvCol: [number, number, number] = [
-        Math.min(1, (0.72 + sedTint * 0.08) * strataContrast),
-        Math.min(1, (0.64 + sedTint * 0.07) * strataContrast),
-        Math.min(1, (0.48 + sedTint * 0.05) * strataContrast),
+        Math.min(1, (0.68 + sedTint * 0.08) * strataContrast),
+        Math.min(1, (0.59 + sedTint * 0.07) * strataContrast),
+        Math.min(1, (0.44 + sedTint * 0.05) * strataContrast),
       ];
-      const allCol: [number, number, number] = [
-        0.30 + sedTint * 0.06,
-        0.41 + sedTint * 0.05,
-        0.24 + sedTint * 0.04,
-      ];
-      const grsCol = lerpRgb([0.52, 0.62, 0.30], biomeBase, 0.55);
-      const forCol = lerpRgb([0.16, 0.34, 0.17], biomeBase, 0.45);
+      // Warm alluvial valley loam/plain color (contrasts vividly against dark mountain forests & grey rock ridges!)
+      const allCol: [number, number, number] = lerpRgb(
+        [0.44 + sedTint * 0.16, 0.46 + sedTint * 0.10, 0.29 + sedTint * 0.06],
+        [0.64, 0.56, 0.38],
+        drySun * 0.65,
+      );
+      const freshGrass = lerpRgb([0.40, 0.48, 0.24], biomeBase, 0.42);
+      const grsCol = lerpRgb(freshGrass, [0.58, 0.50, 0.34], drySun * 0.75);
+      const baseForest = lerpRgb([0.15, 0.29, 0.15], biomeBase, 0.30);
+      const forCol = lerpRgb(baseForest, [0.10, 0.20, 0.11], shadeRich * 0.70);
       const snwCol: [number, number, number] = [0.94, 0.96, 0.99];
 
       // Depth-tinted riverbed/lakebed/seabed color underneath the specular water surface

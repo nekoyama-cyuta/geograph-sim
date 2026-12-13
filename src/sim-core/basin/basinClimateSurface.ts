@@ -193,14 +193,19 @@ export function computeBasinClimateAndSurface(
   const quantW = new Int32Array(8);
   const fracRem = new Float32Array(8);
 
+  const r3Max = N - 1;
   for (let r = 0; r < N; r++) {
     const rUp = r > 0 ? r - 1 : 0;
     const rDn = r < N - 1 ? r + 1 : N - 1;
+    const rUp3 = r >= 3 ? r - 3 : 0;
+    const rDn3 = r + 3 <= r3Max ? r + 3 : r3Max;
     const rowOff = r * N;
     for (let c = 0; c < N; c++) {
       const idx = rowOff + c;
       const cLt = c > 0 ? c - 1 : 0;
       const cRt = c < N - 1 ? c + 1 : N - 1;
+      const cLt3 = c >= 3 ? c - 3 : 0;
+      const cRt3 = c + 3 <= r3Max ? c + 3 : r3Max;
 
       const h = elev[idx];
       const isOcean = h <= 0;
@@ -225,13 +230,22 @@ export function computeBasinClimateAndSurface(
           waterDepthMeters[rowOff + cLt] > 0.08 ||
           waterDepthMeters[rowOff + cRt] > 0.08);
 
+      // Multi-scale Laplacian curvature (>0 concave moist gorge/valley, <0 convex exposed dry ridge)
+      const avg1 = (elev[rUp * N + c] + elev[rDn * N + c] + elev[rowOff + cLt] + elev[rowOff + cRt]) * 0.25;
+      const avg3 = (elev[rUp3 * N + c] + elev[rDn3 * N + c] + elev[rowOff + cLt3] + elev[rowOff + cRt3]) * 0.25;
+      const curv = !isOcean && !lake ? clamp(((avg1 * 0.4 + avg3 * 0.6) - h) / (cellSizeM * 0.35), -1, 1) : 0;
+
       const t = tempC[idx];
       const p = precipMmYr[idx];
-      const moist = soilMoisture[idx];
       const slope = slopeRad[idx];
       const sed = sedimentMeters[idx];
       const hard = clamp01(hardness[idx] || 0.5);
       const asp = solarAspect[idx];
+      const moist =
+        isOcean || lake || isRiverWater
+          ? 1.0
+          : clamp01(soilMoisture[idx] + curv * 0.22 - asp * 0.16);
+      soilMoisture[idx] = moist;
 
       const effSlope = slope / slopeScaleFactor;
       const effFlow = flowAccum[idx] * flowRuleBoost;
@@ -278,35 +292,50 @@ export function computeBasinClimateAndSurface(
         rawW[SurfaceCoverId.GravelSand] = (1 - deepBlend) * 0.28;
         rawW[SurfaceCoverId.AlluvialSoil] = (1 - deepBlend) * 0.10;
       } else {
-        // Steep rock cliffs & exposed hard bedrock
-        const cliffFactor = smoothstep(0.36, 0.72, slope);
-        const thinSoil = 1 - smoothstep(0.2, 2.2, sed);
-        const rockExposure = clamp01(cliffFactor * (0.65 + 0.55 * hard) + thinSoil * smoothstep(0.22, 0.55, slope) * 0.45);
-        rawW[SurfaceCoverId.Bedrock] = rockExposure * 1.45;
+        // Steep rock cliffs, exposed hard bedrock ridges & convex rock spurs
+        const cliffFactor = smoothstep(0.28, 0.62, slope);
+        const thinSoil = 1 - smoothstep(0.15, 2.0, sed);
+        const convexRidge = clamp01((-curv - 0.08) / 0.55);
+        const concaveValley = clamp01((curv - 0.08) / 0.55);
+        const sunlitDry = clamp01((asp - 0.12) / 0.65);
+        const shadedCool = clamp01((-asp - 0.10) / 0.65);
 
-        // Talus / scree aprons on moderately steep debris slopes or rocky mountain foothills
-        const talusSlope = smoothstep(0.20, 0.40, slope) * (1 - smoothstep(0.62, 0.85, slope));
-        const hasDebris = smoothstep(0.15, 3.0, sed);
+        const rockExposure = clamp01(
+          cliffFactor * (0.68 + 0.55 * hard) +
+            thinSoil * smoothstep(0.16, 0.44, slope) * 0.52 +
+            convexRidge * smoothstep(0.14, 0.38, slope) * (0.34 + 0.30 * hard),
+        );
+        rawW[SurfaceCoverId.Bedrock] = rockExposure * 1.5;
+
+        // Talus / scree aprons on moderately steep debris slopes & sunlit mountain spurs
+        const talusSlope = smoothstep(0.18, 0.36, slope) * (1 - smoothstep(0.60, 0.84, slope));
+        const hasDebris = smoothstep(0.12, 2.8, sed);
         const alpineBoost = assigned === BiomeId.AlpineMeadow ? 0.35 : 0;
-        rawW[SurfaceCoverId.Talus] = clamp01(talusSlope * (0.45 + 0.75 * hasDebris) + alpineBoost * smoothstep(0.14, 0.38, slope));
+        const screeChute = convexRidge * smoothstep(0.14, 0.42, slope) * (0.28 + 0.25 * sunlitDry);
+        rawW[SurfaceCoverId.Talus] = clamp01(
+          talusSlope * (0.45 + 0.72 * hasDebris) + alpineBoost * smoothstep(0.14, 0.38, slope) + screeChute,
+        );
 
-        // Gravel & sand: beaches, riverbanks, deserts, braided gravelly channels
+        // Gravel & sand: beaches, riverbanks, deserts, braided piedmont fans & dry sunlit ridge soil
         const isDesert = assigned === BiomeId.Desert || assigned === BiomeId.ColdDesert;
         const beachWeight = assigned === BiomeId.CoastalBeach || (isCoastal && slope < 0.25) ? 0.95 : 0;
         const riverBankWeight = nearRiverOrLake ? 0.55 : 0;
         const desertWeight = isDesert ? 0.85 * (1 - cliffFactor * 0.6) : 0;
-        rawW[SurfaceCoverId.GravelSand] = clamp01(Math.max(beachWeight, riverBankWeight, desertWeight));
+        const piedmontFan = (1 - smoothstep(0.04, 0.14, slope)) * smoothstep(5.0, 22.0, sed) * (0.38 + 0.35 * sunlitDry);
+        rawW[SurfaceCoverId.GravelSand] = clamp01(Math.max(beachWeight, riverBankWeight, desertWeight, piedmontFan));
 
-        // Alluvial soil & wetlands: thick sediment + moist flat valley bottoms
-        const flatMask = 1 - smoothstep(0.08, 0.30, slope);
-        const thickAlluvium = smoothstep(1.2, 6.0, sed);
+        // Alluvial soil & wetlands: thick flat sediment plains & fertile valley bottoms
+        const flatMask = 1 - smoothstep(0.05, 0.20, slope);
+        const thickAlluvium = smoothstep(2.0, 10.0, sed);
         const wetlandBoost = assigned === BiomeId.Wetland ? 1.1 : 0;
         rawW[SurfaceCoverId.AlluvialSoil] = clamp01(
-          wetlandBoost + flatMask * thickAlluvium * smoothstep(0.38, 0.78, moist) * 0.9,
+          wetlandBoost +
+            flatMask * thickAlluvium * (0.45 + 0.55 * smoothstep(0.22, 0.68, moist)) * 1.15 +
+            concaveValley * smoothstep(0.28, 0.65, moist) * 0.38,
         );
 
-        // Snow & Ice: glaciers + high-elevation snowline (shaded slopes accumulate snow at warmer air temp)
-        const snowTempThresh = 1.2 - asp * 1.4; // shaded slope (asp < 0) holds snow up to +2.6 C
+        // Snow & Ice: glaciers + high-elevation snowline (shaded slopes hold snow at warmer air temp)
+        const snowTempThresh = 1.2 - asp * 1.8;
         const snowProb =
           assigned === BiomeId.Glacier
             ? 1.35
@@ -317,7 +346,7 @@ export function computeBasinClimateAndSurface(
 
         // Vegetation cover suppressed by steep cliffs, heavy snow, deserts, and coastal beaches
         const vegAllow = clamp01(
-          (1 - cliffFactor * 0.85) *
+          (1 - cliffFactor * 0.88) *
             (1 - clamp01(snowProb) * 0.85) *
             (isDesert ? 0.15 : 1.0) *
             (beachWeight > 0.5 ? 0.2 : 1.0),
@@ -334,16 +363,18 @@ export function computeBasinClimateAndSurface(
           assigned === BiomeId.Tundra ||
           assigned === BiomeId.AlpineMeadow;
 
+        const shelterBoost = 1 + concaveValley * 0.58 + shadedCool * 0.52 - convexRidge * 0.48 - sunlitDry * 0.42;
         const forestSuit = clamp01(
-          (isForestBiome ? 0.95 : 0.18) *
-            smoothstep(320, 950, p) *
+          (isForestBiome ? 0.92 : 0.24 + concaveValley * 0.34 + shadedCool * 0.28) *
+            smoothstep(260, 880, p) *
             smoothstep(-4, 5, t) *
-            (1 - asp * 0.12),
+            clamp(shelterBoost, 0.20, 1.80),
         );
         const grassSuit = clamp01(
-          (isGrassBiome ? 0.90 : isForestBiome ? 0.28 : 0.45) *
-            smoothstep(120, 520, p) *
-            smoothstep(-7, 2, t),
+          (isGrassBiome ? 0.88 : isForestBiome ? 0.28 + sunlitDry * 0.30 + convexRidge * 0.22 : 0.46) *
+            smoothstep(110, 480, p) *
+            smoothstep(-7, 2, t) *
+            (1 + sunlitDry * 0.22 - concaveValley * 0.16),
         );
 
         rawW[SurfaceCoverId.ForestFloor] = vegAllow * forestSuit;

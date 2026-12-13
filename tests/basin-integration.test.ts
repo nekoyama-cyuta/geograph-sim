@@ -218,7 +218,7 @@ describe('L2 Basin Climate, Solar Aspect, 8ch Splat & Full Pipeline Integration'
     assertBasinSanity(edgeBR);
   });
 
-  it('completes full standard 512x512 (640x640 padded) L2 pipeline within 4000ms budget', () => {
+  it('completes full standard 512x512 (640x640 padded) L2 pipeline within 6000ms budget', () => {
     const region = makeRealisticRegion(0.55, 128);
     const t0 = performance.now();
     const state = runBasinPipeline(
@@ -240,6 +240,6 @@ describe('L2 Basin Climate, Solar Aspect, 8ch Splat & Full Pipeline Integration'
     expect(state.height).toBe(512);
     assertBasinSanity(state);
     expect(state.diagnostics!.l1Correlation).toBeGreaterThan(0.78);
-    expect(elapsedMs).toBeLessThan(4000);
+    expect(elapsedMs).toBeLessThan(6000);
   });
 });

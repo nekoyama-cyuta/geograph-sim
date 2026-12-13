@@ -1,6 +1,12 @@
+﻿import { getLocalTangentBasis } from '../math/geodesicGrid';
 import { createSphericalNoise } from '../math/sphericalNoise';
 import { RockTypeId, type WorldviewProfile } from '../worldview/types';
-import { applyDaviesSpongeRelaxation, type TectonicHistoryFrame } from './nestingLbc';
+import {
+  applyDaviesSpongeRelaxation,
+  type ParentHistoryStaticFields,
+  type RegionTimeHistory,
+  type TectonicHistoryFrame,
+} from './nestingLbc';
 import type { TectonicForcingSampler } from './tectonicForcing';
 
 const DR = [-1, -1, -1, 0, 0, 1, 1, 1];
@@ -54,6 +60,9 @@ export interface EvolutionScratch {
   readonly heapVals: Int32Array;
   meanderBias: Float32Array | null;
   meanderSeedKey: string;
+  cachedVolcRate: Float32Array | null;
+  cachedForcingKey: string;
+  stepCounter: number;
 }
 
 export interface StepEpochOptions {
@@ -87,6 +96,9 @@ export function createEvolutionScratch(size: number): EvolutionScratch {
     heapVals: new Int32Array(cellCount + 32),
     meanderBias: null,
     meanderSeedKey: '',
+    cachedVolcRate: null,
+    cachedForcingKey: '',
+    stepCounter: 0,
   };
 }
 
@@ -162,10 +174,30 @@ export function stepGeologicalEpoch(
 
   // -------------------------------------------------------------------------
   // 1. Tectonic uplift/subsidence, volcanic cone growth & 3D strata exposure
+  //    (Static spatial uplift & volcanic growth rates are cached once per grid level!)
   // -------------------------------------------------------------------------
   const usePresetUplift = options.usePresetUplift === true;
   const preserveHard = options.preserveStaticHardness === true;
   const glacierTemp = profile.erosion.glacierTempThresholdC;
+
+  const forcingKey = `${grid.seed}:${N}:${grid.spanKm.toFixed(2)}:${usePresetUplift ? 1 : 0}`;
+  const needInitForcing = scratch.cachedForcingKey !== forcingKey || !scratch.cachedVolcRate;
+  if (needInitForcing) {
+    if (!scratch.cachedVolcRate) scratch.cachedVolcRate = new Float32Array(cellCount);
+    const volcArr = scratch.cachedVolcRate;
+    for (let i = 0; i < cellCount; i++) {
+      const curElev = bedrockMeters[i] + sedimentMeters[i];
+      if (!usePresetUplift) {
+        upliftRate[i] = sampler.sampleUpliftMPerMyr(nx[i], ny[i], nz[i], baseUpliftRate[i], curElev);
+      }
+      volcArr[i] = sampler.sampleVolcanicGrowthMPerMyr(nx[i], ny[i], nz[i], volcanism[i], curElev);
+    }
+    scratch.cachedForcingKey = forcingKey;
+  }
+
+  const volcArr = scratch.cachedVolcRate!;
+  const updateStrataNow = !preserveHard && (needInitForcing || scratch.stepCounter % 2 === 0);
+  scratch.stepCounter++;
 
   for (let r = 0; r < N; r++) {
     const isEdgeR = r === 0 || r === N - 1;
@@ -173,16 +205,11 @@ export function stepGeologicalEpoch(
     for (let c = 0; c < N; c++) {
       const i = rowOff + c;
       const isRim = isEdgeR || c === 0 || c === N - 1;
-      const curElev = bedrockMeters[i] + sedimentMeters[i];
-      if (!usePresetUplift) {
-        upliftRate[i] = sampler.sampleUpliftMPerMyr(nx[i], ny[i], nz[i], baseUpliftRate[i], curElev);
-      }
 
       // Outermost base-level rim (d === 0) stays anchored to regional datum (or parent LBC in nested mode)
       if (upliftActive && !isRim) {
-        const du = upliftRate[i] * dtMyr;
-        const dVolc = sampler.sampleVolcanicGrowthMPerMyr(nx[i], ny[i], nz[i], volcanism[i], curElev) * dtMyr;
-        const totalUp = du + dVolc;
+        const curElev = bedrockMeters[i] + sedimentMeters[i];
+        const totalUp = (upliftRate[i] + volcArr[i]) * dtMyr;
         // Preserve shoreline stability on very shallow coastal land
         if (curElev > 0.2 && curElev + totalUp < 0.2 && upliftRate[i] < 0) {
           const applied = Math.max(totalUp, -(curElev - 0.2) * 0.65);
@@ -194,7 +221,7 @@ export function stepGeologicalEpoch(
         }
       }
 
-      if (!preserveHard) {
+      if (updateStrataNow) {
         const sh = sampler.sampleStrataHardness(
           nx[i],
           ny[i],
@@ -531,7 +558,8 @@ export function stepGeologicalEpoch(
   }
 
   // Pass 4a: Lateral alluvial spreading (sediment-only! Flattens mountain-front fans & valley bottoms)
-  for (let pass = 0; pass < 2; pass++) {
+  const diffPasses = N >= 480 ? 1 : 2;
+  for (let pass = 0; pass < diffPasses; pass++) {
     for (let i = 0; i < cellCount; i++) rawElev[i] = bedrockMeters[i] + sedimentMeters[i];
     dSed.fill(0);
 
@@ -572,7 +600,7 @@ export function stepGeologicalEpoch(
 
   // Pass 4b: Nonlinear critical-slope hillslope landsliding (widens D8 canyons into V-valleys & sharp ridges)
   // + humid regolith creep (suppressed in arid regions to preserve sharp mesa/cuesta cliffs!)
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < diffPasses; pass++) {
     for (let i = 0; i < cellCount; i++) rawElev[i] = bedrockMeters[i] + sedimentMeters[i];
     dBed.fill(0);
     dSed.fill(0);
@@ -694,6 +722,264 @@ export function resampleSquareField(
     }
   }
   return dst;
+}
+
+function resampleNearestUint8(src: Uint8Array, srcSize: number, dstSize: number): Uint8Array {
+  if (srcSize === dstSize) return new Uint8Array(src);
+  const dst = new Uint8Array(dstSize * dstSize);
+  const scale = (srcSize - 1) / Math.max(1, dstSize - 1);
+  const maxS = srcSize - 1;
+  for (let r = 0; r < dstSize; r++) {
+    const sr = Math.min(maxS, Math.round(r * scale));
+    const sOff = sr * srcSize;
+    const dOff = r * dstSize;
+    for (let c = 0; c < dstSize; c++) {
+      const sc = Math.min(maxS, Math.round(c * scale));
+      dst[dOff + c] = src[sOff + sc];
+    }
+  }
+  return dst;
+}
+
+/**
+ * Downsamples a full padded EvolutionGrid into a coarse multigrid level (e.g. 160x160 or 320x320)
+ * preserving unit sphere normals, categorical rockType, and perimeter river inlets.
+ */
+export function buildDownsampledEvolutionGrid(
+  full: EvolutionGrid,
+  targetSize: number,
+  targetHalo: number,
+): EvolutionGrid {
+  const N = targetSize;
+  const cellCount = N * N;
+  const paddedSpanKm = full.cellSizeKm * (full.size - 1);
+  const targetCellKm = paddedSpanKm / Math.max(1, N - 1);
+
+  const nx = resampleSquareField(full.nx, full.size, N, false);
+  const ny = resampleSquareField(full.ny, full.size, N, false);
+  const nz = resampleSquareField(full.nz, full.size, N, false);
+  for (let i = 0; i < cellCount; i++) {
+    const len = Math.hypot(nx[i], ny[i], nz[i]) || 1;
+    nx[i] /= len;
+    ny[i] /= len;
+    nz[i] /= len;
+  }
+
+  // Conserve boundary river inflows onto the coarse perimeter cells
+  const boundaryInflow = new Float32Array(cellCount);
+  const inletMask = new Uint8Array(cellCount);
+  const fN = full.size;
+  const invScale = (N - 1) / Math.max(1, fN - 1);
+  for (let r = 0; r < fN; r++) {
+    const rowOff = r * fN;
+    for (let c = 0; c < fN; c++) {
+      const idx = rowOff + c;
+      const bi = full.boundaryInflow[idx];
+      const im = full.inletMask[idx];
+      if (bi > 0 || im > 0) {
+        const cr = Math.min(N - 1, Math.round(r * invScale));
+        const cc = Math.min(N - 1, Math.round(c * invScale));
+        const cIdx = cr * N + cc;
+        if (bi > boundaryInflow[cIdx]) boundaryInflow[cIdx] = bi;
+        if (im > 0) inletMask[cIdx] = 1;
+      }
+    }
+  }
+
+  return {
+    size: N,
+    haloCells: targetHalo,
+    spanKm: full.spanKm,
+    cellSizeKm: targetCellKm,
+    radiusKm: full.radiusKm,
+    seed: full.seed,
+    nx,
+    ny,
+    nz,
+    bedrockMeters: resampleSquareField(full.bedrockMeters, full.size, N, false),
+    sedimentMeters: resampleSquareField(full.sedimentMeters, full.size, N, true),
+    rockType: resampleNearestUint8(full.rockType, full.size, N),
+    baseHardness: resampleSquareField(full.baseHardness, full.size, N, true),
+    hardness: resampleSquareField(full.hardness, full.size, N, true),
+    strataLayer: resampleSquareField(full.strataLayer, full.size, N, true),
+    volcanism: resampleSquareField(full.volcanism, full.size, N, true),
+    baseUpliftRate: resampleSquareField(full.baseUpliftRate, full.size, N, false),
+    upliftRate: resampleSquareField(full.upliftRate, full.size, N, false),
+    precipMmYr: resampleSquareField(full.precipMmYr, full.size, N, true),
+    tempC: resampleSquareField(full.tempC, full.size, N, false),
+    boundaryInflow,
+    inletMask,
+    flowAccum: new Float32Array(cellCount),
+    waterDepthMeters: new Float32Array(cellCount),
+    cumulativeUpliftMeters: resampleSquareField(full.cumulativeUpliftMeters, full.size, N, false),
+    cumulativeErosionMeters: resampleSquareField(full.cumulativeErosionMeters, full.size, N, true),
+  };
+}
+
+/**
+ * Prolongs (upsamples) evolved dynamic fields from a coarse multigrid level into a finer EvolutionGrid,
+ * adding an optional subtle symmetry-breaking micro-perturbation on land to seed fine-scale tributaries.
+ */
+export function prolongIntoEvolutionGrid(
+  coarse: EvolutionGrid,
+  fine: EvolutionGrid,
+  sampler?: TectonicForcingSampler,
+  microPerturbScale = 0.25,
+): void {
+  const N = fine.size;
+  fine.bedrockMeters.set(resampleSquareField(coarse.bedrockMeters, coarse.size, N, false));
+  fine.sedimentMeters.set(resampleSquareField(coarse.sedimentMeters, coarse.size, N, true));
+  fine.cumulativeUpliftMeters.set(resampleSquareField(coarse.cumulativeUpliftMeters, coarse.size, N, false));
+  fine.cumulativeErosionMeters.set(resampleSquareField(coarse.cumulativeErosionMeters, coarse.size, N, true));
+
+  if (sampler && microPerturbScale > 0) {
+    const cellCount = N * N;
+    for (let i = 0; i < cellCount; i++) {
+      const e = fine.bedrockMeters[i] + fine.sedimentMeters[i];
+      if (e > 2.0 && fine.sedimentMeters[i] < 4.0) {
+        const d = sampler.sampleInitialMicroSeedM(fine.nx[i], fine.ny[i], fine.nz[i], e) * microPerturbScale;
+        fine.bedrockMeters[i] += d;
+      }
+    }
+  }
+}
+
+/**
+ * Extracts compact static fields from a coarse parent EvolutionGrid so a cloned RegionTimeHistory
+ * can advance forward in time during nested L2 "+1.0 Myr" extensions without re-running full 512x512 L1.
+ */
+export function extractParentStaticFields(
+  coarseGrid: EvolutionGrid,
+  centerLat: number,
+  centerLon: number,
+): ParentHistoryStaticFields {
+  return {
+    centerLat,
+    centerLon,
+    radiusKm: coarseGrid.radiusKm,
+    seed: coarseGrid.seed,
+    rockType: new Uint8Array(coarseGrid.rockType),
+    baseHardness: new Float32Array(coarseGrid.baseHardness),
+    volcanism: new Float32Array(coarseGrid.volcanism),
+    baseUpliftRate: new Float32Array(coarseGrid.baseUpliftRate),
+    precipMmYr: new Float32Array(coarseGrid.precipMmYr),
+    tempC: new Float32Array(coarseGrid.tempC),
+    boundaryInflow: new Float32Array(coarseGrid.boundaryInflow),
+    inletMask: new Uint8Array(coarseGrid.inletMask),
+  };
+}
+
+/**
+ * Advances a private cloned RegionTimeHistory forward by deltaMyr on its compact coarse grid
+ * (typically 160x160, ~60-80ms for +1.0 Myr) so nested L2 extensions stay boundary-consistent!
+ */
+export function advanceParentHistoryCoarse(
+  history: RegionTimeHistory,
+  sampler: TectonicForcingSampler,
+  profile: WorldviewProfile,
+  deltaMyr: number,
+  upliftActive: boolean,
+  steps = 6,
+): RegionTimeHistory {
+  const sf = history.staticFields;
+  if (!sf || history.frames.length === 0 || deltaMyr <= 0) return history;
+
+  const N = history.historySize;
+  const cellCount = N * N;
+  const lastFrame = history.frames[history.frames.length - 1];
+  const cellKm = history.paddedSpanKm / Math.max(1, N - 1);
+  const half = (N - 1) * 0.5;
+  const safeR = Math.max(100, sf.radiusKm);
+
+  const cosLat = Math.cos(sf.centerLat);
+  const cx = cosLat * Math.cos(sf.centerLon);
+  const cy = Math.sin(sf.centerLat);
+  const cz = cosLat * Math.sin(sf.centerLon);
+  const { east, north } = getLocalTangentBasis(cx, cy, cz);
+
+  const nx = new Float32Array(cellCount);
+  const ny = new Float32Array(cellCount);
+  const nz = new Float32Array(cellCount);
+  for (let r = 0; r < N; r++) {
+    const dyKm = (half - r) * cellKm;
+    const rowOff = r * N;
+    for (let c = 0; c < N; c++) {
+      const dxKm = (c - half) * cellKm;
+      const distKm = Math.hypot(dxKm, dyKm);
+      let px = cx, py = cy, pz = cz;
+      if (distKm >= 1e-6) {
+        const ang = distKm / safeR;
+        const sinA = Math.sin(ang);
+        const cosA = Math.cos(ang);
+        const ux = dxKm / distKm;
+        const uy = dyKm / distKm;
+        const tx = east[0] * ux + north[0] * uy;
+        const ty = east[1] * ux + north[1] * uy;
+        const tz = east[2] * ux + north[2] * uy;
+        px = cx * cosA + tx * sinA;
+        py = cy * cosA + ty * sinA;
+        pz = cz * cosA + tz * sinA;
+        const len = Math.hypot(px, py, pz) || 1;
+        px /= len; py /= len; pz /= len;
+      }
+      const idx = rowOff + c;
+      nx[idx] = px; ny[idx] = py; nz[idx] = pz;
+    }
+  }
+
+  const coarseGrid: EvolutionGrid = {
+    size: N,
+    haloCells: Math.max(2, Math.round(N * 0.1)),
+    spanKm: history.paddedSpanKm * 0.8,
+    cellSizeKm: cellKm,
+    radiusKm: sf.radiusKm,
+    seed: sf.seed,
+    nx,
+    ny,
+    nz,
+    bedrockMeters: new Float32Array(lastFrame.bedrockMeters),
+    sedimentMeters: new Float32Array(lastFrame.sedimentMeters),
+    rockType: new Uint8Array(sf.rockType),
+    baseHardness: new Float32Array(sf.baseHardness),
+    hardness: new Float32Array(sf.baseHardness),
+    strataLayer: new Float32Array(cellCount).fill(0.5),
+    volcanism: new Float32Array(sf.volcanism),
+    baseUpliftRate: new Float32Array(sf.baseUpliftRate),
+    upliftRate: new Float32Array(sf.baseUpliftRate),
+    precipMmYr: new Float32Array(sf.precipMmYr),
+    tempC: new Float32Array(sf.tempC),
+    boundaryInflow: new Float32Array(sf.boundaryInflow),
+    inletMask: new Uint8Array(sf.inletMask),
+    flowAccum: new Float32Array(lastFrame.flowAccum),
+    waterDepthMeters: new Float32Array(cellCount),
+    cumulativeUpliftMeters: new Float32Array(cellCount),
+    cumulativeErosionMeters: new Float32Array(cellCount),
+  };
+
+  const scratch = createEvolutionScratch(N);
+  const dt = deltaMyr / steps;
+  const newFrames = [...history.frames];
+  let curTime = lastFrame.timeMyr;
+  const midStep = Math.floor(steps / 2);
+
+  for (let s = 1; s <= steps; s++) {
+    stepGeologicalEpoch(coarseGrid, scratch, sampler, profile, dt, upliftActive);
+    curTime += dt;
+    if (s === midStep || s === steps) {
+      newFrames.push({
+        timeMyr: Number(curTime.toFixed(3)),
+        bedrockMeters: new Float32Array(coarseGrid.bedrockMeters),
+        sedimentMeters: new Float32Array(coarseGrid.sedimentMeters),
+        flowAccum: new Float32Array(coarseGrid.flowAccum),
+      });
+    }
+  }
+
+  return {
+    ...history,
+    totalTimeMyr: Number(curTime.toFixed(3)),
+    frames: newFrames,
+  };
 }
 
 /**

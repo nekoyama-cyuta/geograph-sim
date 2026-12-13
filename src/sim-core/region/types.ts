@@ -1,3 +1,8 @@
+import {
+  collectHistoryTransferables,
+  type RegionTimeHistory,
+} from '../geology/nestingLbc';
+
 export interface RegionRequest {
   readonly centerCellIndex: number;
   readonly centerLat: number; // [rad]
@@ -51,6 +56,7 @@ export interface RegionGridState {
   readonly soilMoisture: Float32Array;
   readonly slopeRad: Float32Array;
   readonly biomeId: Uint8Array;
+  timeHistory?: RegionTimeHistory;
   diagnostics: RegionDiagnostics | null;
 }
 
@@ -148,5 +154,6 @@ export function collectRegionTransferableBuffers(state: RegionGridState): ArrayB
   add(state.soilMoisture);
   add(state.slopeRad);
   add(state.biomeId);
+  collectHistoryTransferables(state.timeHistory, seen);
   return Array.from(seen);
 }

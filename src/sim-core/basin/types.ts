@@ -1,3 +1,33 @@
+import {
+  collectHistoryTransferables,
+  type RegionTimeHistory,
+} from '../geology/nestingLbc';
+
+export interface BasinEpochPreviewFrame {
+  readonly timeMyr: number;
+  readonly previewSize: number;
+  readonly bedrockMeters: Float32Array;
+  readonly sedimentMeters: Float32Array;
+  readonly waterDepthMeters: Float32Array;
+  readonly cumulativeErosionMeters: Float32Array;
+}
+
+export interface BasinTimeHistory {
+  readonly previewSize: number;
+  readonly frames: BasinEpochPreviewFrame[];
+}
+
+export interface BasinEvolutionCheckpoint {
+  readonly paddedSize: number;
+  readonly haloCells: number;
+  readonly timeMyr: number;
+  readonly bedrockMeters: Float32Array;
+  readonly sedimentMeters: Float32Array;
+  readonly cumulativeUpliftMeters: Float32Array;
+  readonly cumulativeErosionMeters: Float32Array;
+  readonly parentTimeHistory?: RegionTimeHistory;
+}
+
 export const SurfaceCoverId = {
   Bedrock: 0,
   Talus: 1,
@@ -76,6 +106,11 @@ export interface BasinGridState {
   readonly biomeId: Uint8Array;
   readonly surfaceCover: Uint8Array;
   readonly splatWeights: Uint8Array; // 8 * cellCount, normalized 0..255 summing to 255 per cell
+  readonly cumulativeUpliftMeters: Float32Array;
+  readonly cumulativeErosionMeters: Float32Array;
+  timeMyr: number;
+  timeHistory?: BasinTimeHistory;
+  checkpoint?: BasinEvolutionCheckpoint;
   diagnostics: BasinDiagnostics | null;
 }
 
@@ -164,6 +199,9 @@ export function createEmptyBasinState(
     biomeId: new Uint8Array(cellCount),
     surfaceCover: new Uint8Array(cellCount),
     splatWeights: new Uint8Array(cellCount * 8),
+    cumulativeUpliftMeters: new Float32Array(cellCount),
+    cumulativeErosionMeters: new Float32Array(cellCount),
+    timeMyr: 0,
     diagnostics: null,
   };
 }
@@ -194,5 +232,22 @@ export function collectBasinTransferableBuffers(state: BasinGridState): ArrayBuf
   add(state.biomeId);
   add(state.surfaceCover);
   add(state.splatWeights);
+  add(state.cumulativeUpliftMeters);
+  add(state.cumulativeErosionMeters);
+  if (state.timeHistory) {
+    for (const f of state.timeHistory.frames) {
+      add(f.bedrockMeters);
+      add(f.sedimentMeters);
+      add(f.waterDepthMeters);
+      add(f.cumulativeErosionMeters);
+    }
+  }
+  if (state.checkpoint) {
+    add(state.checkpoint.bedrockMeters);
+    add(state.checkpoint.sedimentMeters);
+    add(state.checkpoint.cumulativeUpliftMeters);
+    add(state.checkpoint.cumulativeErosionMeters);
+    collectHistoryTransferables(state.checkpoint.parentTimeHistory, seen);
+  }
   return Array.from(seen);
 }

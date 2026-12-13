@@ -5,12 +5,84 @@ export interface TectonicHistoryFrame {
   readonly flowAccum: Float32Array;
 }
 
+export interface ParentHistoryStaticFields {
+  readonly centerLat: number;
+  readonly centerLon: number;
+  readonly radiusKm: number;
+  readonly seed: string;
+  readonly rockType: Uint8Array;
+  readonly baseHardness: Float32Array;
+  readonly volcanism: Float32Array;
+  readonly baseUpliftRate: Float32Array;
+  readonly precipMmYr: Float32Array;
+  readonly tempC: Float32Array;
+  readonly boundaryInflow: Float32Array;
+  readonly inletMask: Uint8Array;
+}
+
 export interface RegionTimeHistory {
   readonly historySize: number;
   readonly paddedSpanKm: number;
   readonly totalTimeMyr: number;
   readonly upliftScale: number;
   readonly frames: TectonicHistoryFrame[];
+  readonly staticFields?: ParentHistoryStaticFields;
+}
+
+export function cloneRegionTimeHistory(src: RegionTimeHistory): RegionTimeHistory {
+  return {
+    historySize: src.historySize,
+    paddedSpanKm: src.paddedSpanKm,
+    totalTimeMyr: src.totalTimeMyr,
+    upliftScale: src.upliftScale,
+    frames: src.frames.map((f) => ({
+      timeMyr: f.timeMyr,
+      bedrockMeters: new Float32Array(f.bedrockMeters),
+      sedimentMeters: new Float32Array(f.sedimentMeters),
+      flowAccum: new Float32Array(f.flowAccum),
+    })),
+    staticFields: src.staticFields
+      ? {
+          centerLat: src.staticFields.centerLat,
+          centerLon: src.staticFields.centerLon,
+          radiusKm: src.staticFields.radiusKm,
+          seed: src.staticFields.seed,
+          rockType: new Uint8Array(src.staticFields.rockType),
+          baseHardness: new Float32Array(src.staticFields.baseHardness),
+          volcanism: new Float32Array(src.staticFields.volcanism),
+          baseUpliftRate: new Float32Array(src.staticFields.baseUpliftRate),
+          precipMmYr: new Float32Array(src.staticFields.precipMmYr),
+          tempC: new Float32Array(src.staticFields.tempC),
+          boundaryInflow: new Float32Array(src.staticFields.boundaryInflow),
+          inletMask: new Uint8Array(src.staticFields.inletMask),
+        }
+      : undefined,
+  };
+}
+
+export function collectHistoryTransferables(
+  history: RegionTimeHistory | undefined,
+  seen: Set<ArrayBuffer>,
+): void {
+  if (!history) return;
+  const add = (arr: ArrayBufferView) => {
+    if (arr.buffer instanceof ArrayBuffer) seen.add(arr.buffer);
+  };
+  for (const f of history.frames) {
+    add(f.bedrockMeters);
+    add(f.sedimentMeters);
+    add(f.flowAccum);
+  }
+  if (history.staticFields) {
+    add(history.staticFields.rockType);
+    add(history.staticFields.baseHardness);
+    add(history.staticFields.volcanism);
+    add(history.staticFields.baseUpliftRate);
+    add(history.staticFields.precipMmYr);
+    add(history.staticFields.tempC);
+    add(history.staticFields.boundaryInflow);
+    add(history.staticFields.inletMask);
+  }
 }
 
 export interface ParentHistorySample {
