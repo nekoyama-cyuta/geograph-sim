@@ -29,15 +29,16 @@ export function applyBasinDropletErosion(
     elev[i] = bedrockMeters[i] + sedimentMeters[i];
   }
 
-  const inertia = 0.24;
+  const inertia = 0.22;
   const oneMinusInertia = 1 - inertia;
-  const capacityFactor = 1.65;
-  const minSlopeM = 0.28;
-  const depositSpeed = 0.30;
-  const erodeSpeed = 0.10 * Math.max(0.25, profile.erosion.streamPowerK / 0.018);
-  const evaporateFactor = 1 - 0.032;
-  const maxLifetime = Math.min(52, Math.max(24, Math.floor(N * 0.085)));
-  const maxErodePerStep = 7.5;
+  const capacityFactor = 1.85;
+  const minSlopeM = 0.24;
+  const depositSpeed = 0.28;
+  const erodeSpeed = 0.125 * Math.max(0.25, profile.erosion.streamPowerK / 0.018);
+  const evaporateFactor = 1 - 0.024;
+  // Longer droplet lifetimes carve interconnected downhill dendritic gullies & spurs perpendicular to contours
+  const maxLifetime = Math.min(76, Math.max(36, Math.floor(N * 0.12)));
+  const maxErodePerStep = 8.5;
   const minCoord = 1.5;
   const spanCoord = N - 2.5 - minCoord;
 
@@ -312,6 +313,20 @@ export function applyBasinFluvialAndTalusErosion(
             if (e1 > 0) dSed[n1] += e1 * invSum;
             if (e2 > 0) dSed[n2] += e2 * invSum;
             if (e3 > 0) dSed[n3] += e3 * invSum;
+          } else if (work.precipMmYr[idx] > 480 && work.hardness[idx] < 0.72) {
+            // Humid hillslope soil creep: gently rounds convex soil-mantled ridges between sharp V-valleys
+            const avgNb = (elev[n0] + elev[n1] + elev[n2] + elev[n3]) * 0.25;
+            const lap = avgNb - h;
+            const creepK = Math.min(0.14, ((work.precipMmYr[idx] - 480) / 1400) * 0.14);
+            const deltaCreep = lap * creepK;
+            if (deltaCreep > 0) {
+              dSed[idx] += deltaCreep;
+            } else {
+              const rem = -deltaCreep;
+              const fromSed = Math.min(sedimentMeters[idx], rem);
+              dSed[idx] -= fromSed;
+              dBed[idx] -= (rem - fromSed) * 0.5;
+            }
           }
         }
       }

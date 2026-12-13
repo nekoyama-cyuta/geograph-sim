@@ -95,4 +95,70 @@ describe('L2 3D Tilted/Folded Rock Strata & Micro-Relief', () => {
     expect(maxStrata - minStrata).toBeGreaterThan(0.7);
     expect(maxHard - minHard).toBeGreaterThan(0.22);
   });
+
+  it('avoids contour-parallel sin(z) washboard inversions on sedimentary slopes and differentiates karst, arid plateau, and granite alpine landforms', () => {
+    const makeTestWork = (rock: number, hard: number, precip: number, temp: number, elevSlope: number) => {
+      const region = createEmptyRegionState({
+        centerCellIndex: 0, centerLat: 0.45, centerLon: 0.3, spanKm: 512, resolution: 64, haloCells: 8, seed: 'arch-1',
+      });
+      const W = region.width;
+      for (let r = 0; r < W; r++) {
+        for (let c = 0; c < W; c++) {
+          const idx = r * W + c;
+          region.bedrockMeters[idx] = 1600 - (r - 32) * elevSlope;
+          region.hardness[idx] = hard;
+          region.rockType[idx] = rock;
+          region.precipMmYr[idx] = precip;
+          region.tempC[idx] = temp;
+          region.upliftRate[idx] = rock === RockTypeId.Granite ? 220 : 60;
+        }
+      }
+      const work = projectRegionToBasinWorkGrid(
+        region,
+        { centerCol: 32, centerRow: 32, spanKm: 16, resolution: 64, haloCells: 8, seed: 'arch-1' },
+        6371,
+      );
+      applyBasinStrataAndRelief(work, standardFantasyProfile, 'arch-1');
+      return work;
+    };
+
+    // 1. Humid sedimentary hillside (no periodic contour-line inversions!)
+    const sed = makeTestWork(RockTypeId.Sedimentary, 0.42, 1200, 10, 600); // ~36 deg regional slope -> ~18.75 m/cell drop
+    const N = sed.paddedSize;
+    let total = 0;
+    let reversed = 0;
+    for (let c = 12; c < N - 12; c += 2) {
+      for (let r = 12; r < N - 12; r++) {
+        const e0 = sed.bedrockMeters[r * N + c];
+        const e1 = sed.bedrockMeters[(r + 1) * N + c];
+        total++;
+        if (e1 >= e0) reversed++;
+      }
+    }
+    expect(reversed / Math.max(1, total)).toBeLessThan(0.04);
+
+    // 2. Landform diversity: Humid Limestone Karst vs Granite Alpine vs Arid Sedimentary Plateau
+    // must produce genuinely distinct elevation residuals (low mutual correlation of added micro-relief!)
+    const karst = makeTestWork(RockTypeId.Limestone, 0.50, 1400, 14, 40);
+    const arid = makeTestWork(RockTypeId.Sedimentary, 0.45, 160, 18, 40);
+    const alpine = makeTestWork(RockTypeId.Granite, 0.85, 900, -4, 40);
+
+    const residuals = (w: typeof karst) => {
+      const out: number[] = [];
+      for (let r = 10; r < N - 10; r += 2) {
+        for (let c = 10; c < N - 10; c += 2) {
+          const i = r * N + c;
+          out.push(w.bedrockMeters[i] + w.sedimentMeters[i] - w.baselineL1Elev[i]);
+        }
+      }
+      return out;
+    };
+    const rKarst = residuals(karst);
+    const rArid = residuals(arid);
+    const rAlpine = residuals(alpine);
+
+    // Karst vs Alpine and Arid vs Karst must not be carbon-copy scaled noise (correlation < 0.72)
+    expect(pearson(rKarst, rAlpine)).toBeLessThan(0.72);
+    expect(pearson(rKarst, rArid)).toBeLessThan(0.72);
+  });
 });

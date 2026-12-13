@@ -344,15 +344,16 @@ export function applyFieldMicroErosion(
 
   if (dropletCount > 0) {
     const rng = createRng(`${seed}:l3-droplets:${N}`);
-    const inertia = 0.22;
+    const inertia = 0.20;
     const oneMinusInertia = 1 - inertia;
-    const capacityFactor = 1.4;
-    const minSlopeM = 0.04;
-    const depositSpeed = 0.32;
-    const erodeSpeed = 0.08 * Math.max(0.25, profile.erosion.streamPowerK / 0.018);
-    const evaporateFactor = 1 - 0.036;
-    const maxLifetime = Math.min(46, Math.max(20, Math.floor(N * 0.075)));
-    const maxErodePerStep = 0.85;
+    const capacityFactor = 1.65;
+    const minSlopeM = 0.035;
+    const depositSpeed = 0.30;
+    const erodeSpeed = 0.105 * Math.max(0.25, profile.erosion.streamPowerK / 0.018);
+    const evaporateFactor = 1 - 0.025;
+    // Longer L3 droplet runs carve crisp downhill rills, chutes & micro-gullies across 1km hillsides
+    const maxLifetime = Math.min(68, Math.max(30, Math.floor(N * 0.105)));
+    const maxErodePerStep = 1.1;
     const minCoord = 1.5;
     const spanCoord = N - 2.5 - minCoord;
 
@@ -527,6 +528,20 @@ export function applyFieldMicroErosion(
           if (e1 > 0) dSed[n1] += e1 * invSum;
           if (e2 > 0) dSed[n2] += e2 * invSum;
           if (e3 > 0) dSed[n3] += e3 * invSum;
+        } else if (precipMmYr[idx] > 480 && hardness[idx] < 0.72) {
+          // Humid hillslope soil creep: smoothly rounds soil-covered micro-slopes while keeping gullies crisp
+          const avgNb = (elev[n0] + elev[n1] + elev[n2] + elev[n3]) * 0.25;
+          const lap = avgNb - h;
+          const creepK = Math.min(0.16, ((precipMmYr[idx] - 480) / 1400) * 0.16);
+          const dc = lap * creepK;
+          if (dc > 0) {
+            dSed[idx] += dc;
+          } else {
+            const rem = Math.min(Math.max(0, h - 0.12), -dc);
+            const fromSed = Math.min(sedimentMeters[idx], rem);
+            dSed[idx] -= fromSed;
+            dBed[idx] -= (rem - fromSed) * 0.5;
+          }
         }
       }
     }

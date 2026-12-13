@@ -481,13 +481,15 @@ export class FieldScene {
             vec3 wn = abs(normalize(vWorldNormPbr));
             float steep = 1.0 - clamp(wn.y, 0.0, 1.0);
 
-            // Triplanar cliff rock strata & vertical fracture detail (prevents UV stretch on sheer cliffs)
+            // Triplanar cliff rock fractures & faint bedding (strictly gated to steep cliff faces >38 deg, zero contour stripes on hills!)
             float rockXZ = tsNoise2(mp.xz * 0.45) * 0.6 + tsNoise2(mp.xz * 1.9) * 0.4;
-            float rockXY = tsNoise2(vec2(mp.x * 0.35, mp.y * 1.1)) * 0.65 + tsNoise2(vec2(mp.x * 1.5, mp.y * 3.2)) * 0.35;
-            float rockZY = tsNoise2(vec2(mp.z * 0.35, mp.y * 1.1)) * 0.65 + tsNoise2(vec2(mp.z * 1.5, mp.y * 3.2)) * 0.35;
+            float rockXY = tsNoise2(vec2(mp.x * 0.35, mp.y * 0.75)) * 0.65 + tsNoise2(vec2(mp.x * 1.5, mp.y * 2.2)) * 0.35;
+            float rockZY = tsNoise2(vec2(mp.z * 0.35, mp.y * 0.75)) * 0.65 + tsNoise2(vec2(mp.z * 1.5, mp.y * 2.2)) * 0.35;
             float sideWeight = max(0.001, wn.x + wn.z);
-            float triRock = mix(rockXZ, (rockZY * wn.x + rockXY * wn.z) / sideWeight, smoothstep(0.15, 0.55, steep));
-            float bedBands = 0.80 + 0.36 * sin(mp.y * 1.65 + strata * 6.283 + triRock * 2.2);
+            float triRock = mix(rockXZ, (rockZY * wn.x + rockXY * wn.z) / sideWeight, smoothstep(0.20, 0.58, steep));
+            float cliffOnly = smoothstep(0.32, 0.68, steep);
+            float irregularBed = tsNoise2(vec2(mp.y * 0.18 + strata * 2.4 + triRock * 1.2, (mp.x + mp.z) * 0.04));
+            float bedBands = mix(1.0, 0.80 + 0.38 * irregularBed, cliffOnly);
 
             // High-frequency gravel, soil, grass, and forest floor micro-textures (3 octaves down to ~15 cm!)
             float fineGrain = tsNoise2(mp.xz * 2.8);

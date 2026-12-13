@@ -1,5 +1,6 @@
 import { SurfaceCoverId } from '../basin/types';
 import { createRng } from '../math/prng';
+import { createSphericalNoise } from '../math/sphericalNoise';
 import {
   BiomeId,
   type BiomeRuleDefinition,
@@ -367,6 +368,7 @@ export function generateFieldScatter(
   const MAX_ITEMS = 24000;
 
   const rng = createRng(`${seed}:l3-scatter:${state.centerCol}:${state.centerRow}:${W}`);
+  const groveNoise = createSphericalNoise(`${seed}:l3-veg-groves`);
 
   const rockRgbMap = new Map<number, [number, number, number]>();
   for (const r of profile.lithology) rockRgbMap.set(r.id, hexToRgb255(r.colorHex));
@@ -507,10 +509,25 @@ export function generateFieldScatter(
       // 4. Vegetation (strictly excluded from steep cliffs > 34 deg ~ 0.59 rad & heavy snowpack)
       if (slope > 0.59 || wSnw > 0.55) continue;
 
-      // Trees: prefer ForestFloor, moist alluvial/riparian margins, gentle-to-moderate slopes
-      const treeChance = (wFor * 0.75 + wAll * 0.22 + (wet > 0.2 ? 0.14 : 0)) * (1 - slope / 0.65);
-      if (treeChance > 0.10 && roll < treeChance) {
-        // Cold / Taiga / shaded slopes favor Conifers; warmer temperate/tropical favor Broadleaf
+      // Coherent ecological grove clustering (~60m groves + ~160m woodland patches -> natural forests & clearings!)
+      const grove =
+        0.5 +
+        0.34 * groveNoise.sample3D(xM * 0.015, zM * 0.015, exactElev * 0.012) +
+        0.22 * groveNoise.sample3D(xM * 0.006 + 11.4, zM * 0.006 - 7.1, 3.2);
+      const groveCluster = smoothstep(0.28, 0.72, grove);
+      // Alpine treeline & soil depth gating: trees thrive in warm/moist soil, fade smoothly near timberline (< 1.5 C)
+      const treelineFactor = smoothstep(-0.5, 3.2, temp);
+      const soilSupport = smoothstep(0.05, 0.85, state.sedimentMeters[idx] + wFor * 0.8 + wAll * 1.0);
+
+      // Trees: clustered groves on ForestFloor, moist alluvial/riparian margins, gentle-to-moderate slopes
+      const riparianBoost = wet > 0.18 ? 0.30 : 0;
+      const treeChance =
+        (wFor * 0.85 + wAll * 0.28 + riparianBoost) *
+        (1 - slope / 0.65) *
+        (0.25 + 0.95 * groveCluster) *
+        treelineFactor *
+        (0.35 + 0.65 * soilSupport);
+      if (treeChance > 0.12 && roll < treeChance) {
         const coniferBias =
           biome === BiomeId.Taiga || temp < 7.5 || (asp < -0.2 && temp < 12) ? 0.85 : 0.22;
         const isConifer = rng.nextFloat() < coniferBias;
@@ -542,10 +559,13 @@ export function generateFieldScatter(
         continue;
       }
 
-      // Shrubs & grass tufts on open grassland, savanna, steppe, tundra, forest edges
-      const openVeg = wGrs * 0.62 + wFor * 0.25 + wAll * 0.35;
-      if (openVeg > 0.14 && roll < openVeg * 0.72) {
-        const isShrub = rng.nextFloat() < 0.36;
+      // Shrubs & grass tufts clustered in sheltered meadows, forest margins, and subalpine hollows
+      const openVeg =
+        (wGrs * 0.68 + wFor * 0.24 + wAll * 0.36) *
+        (0.25 + 0.90 * groveCluster) *
+        smoothstep(-4.0, 1.5, temp);
+      if (openVeg > 0.16 && roll < openVeg * 0.72) {
+        const isShrub = rng.nextFloat() < (temp < 3.0 ? 0.45 : 0.34);
         const vJitter = 0.85 + rng.nextFloat() * 0.28;
         if (isShrub) {
           pushItem(
