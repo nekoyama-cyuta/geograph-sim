@@ -115,4 +115,41 @@ describe('SimWorkerClient race and cancellation safety (Review Focus #2)', () =>
     expect(res.elapsedMs).toBe(123);
     client.dispose();
   });
+
+  it('keeps warm idle worker alive on idle cancel() and respawns a fresh worker after onerror', async () => {
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    const client = createSimWorkerClient();
+
+    const p1 = client.run({
+      params: { seed: 's1', subdivisionLevel: 4 },
+      worldviewId: 'standard-fantasy',
+    });
+    const w1 = MockWorker.instances[0];
+    w1.emitMessage({ type: 'complete', requestId: 1, state: createEmptyPlanetState(16), elapsedMs: 10 });
+    await p1;
+
+    // Idle cancel() must NOT terminate the warm worker
+    client.cancel();
+    expect(w1.terminated).toBe(false);
+
+    // Trigger onerror on next run -> must reject AND clear broken worker so next run spawns w2
+    const p2 = client.run({
+      params: { seed: 's2', subdivisionLevel: 4 },
+      worldviewId: 'standard-fantasy',
+    });
+    w1.emitError('');
+    await expect(p2).rejects.toThrow(/Worker/i);
+    expect(w1.terminated).toBe(true);
+
+    const p3 = client.run({
+      params: { seed: 's3', subdivisionLevel: 4 },
+      worldviewId: 'standard-fantasy',
+    });
+    expect(MockWorker.instances.length).toBe(2);
+    const w2 = MockWorker.instances[1];
+    w2.emitMessage({ type: 'complete', requestId: 3, state: createEmptyPlanetState(32), elapsedMs: 15 });
+    const res3 = await p3;
+    expect(res3.state.cellCount).toBe(32);
+    client.dispose();
+  });
 });

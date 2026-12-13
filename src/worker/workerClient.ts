@@ -84,10 +84,27 @@ export function createSimWorkerClient(): SimWorkerClient {
     };
     w.onerror = (e) => {
       if (w !== worker) return;
+      const detail = e.message?.trim();
+      w.terminate();
+      worker = null;
       const reject = pendingReject;
       pendingResolve = null;
       pendingReject = null;
-      reject?.(new Error(e.message || 'Worker runtime error'));
+      reject?.(
+        new Error(
+          detail ||
+            'Worker の読み込みまたは実行に失敗しました（開発サーバーが起動中か確認して再読込してください）',
+        ),
+      );
+    };
+    w.onmessageerror = () => {
+      if (w !== worker) return;
+      w.terminate();
+      worker = null;
+      const reject = pendingReject;
+      pendingResolve = null;
+      pendingReject = null;
+      reject?.(new Error('Worker メッセージのデシリアライズに失敗しました'));
     };
     return w;
   };
@@ -160,7 +177,10 @@ export function createSimWorkerClient(): SimWorkerClient {
 
     cancel() {
       currentRequestId = 0;
-      resetWorker();
+      // Only terminate if a job is actually in-flight; keep warm idle worker & cached grids alive
+      if (pendingReject) {
+        resetWorker();
+      }
     },
 
     onProgress(cb) {
