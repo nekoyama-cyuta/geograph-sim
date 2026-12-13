@@ -11,7 +11,10 @@ export class BasinDiagnosticsPanel {
   }
 
   update(diag: BasinDiagnostics | null): void {
-    if (!diag) return;
+    if (!diag) {
+      this.el.innerHTML = `<div class="ts-section-title">L2 盆地・渓谷品質診断</div><div class="ts-status">L2 生成後に表示します</div>`;
+      return;
+    }
 
     const statusHtml =
       diag.warnings.length === 0

@@ -132,30 +132,33 @@ export function applyBasinStrataAndRelief(
     const orogenWeight = clamp01(elevFactor * 0.5 + upliftFactor * 0.35 + hardFactor * 0.25);
 
     let delta = 0;
+    // Smooth blend between terrestrial/shelf relief and subdued abyssal seafloor across [-260, -140]m (Minor #12)
+    const shelfT = clamp01((baseElev + 260) / 120);
+    const shelfBlend = shelfT * shelfT * (3 - 2 * shelfT);
 
-    if (baseElev > -220) {
+    const subseaDelta = detail * 22 + ridged * 18;
+    let landDelta = 0;
+
+    if (shelfBlend > 0) {
       // Base structural spurs & micro-ridges (proportional to rock hardness and uplift)
-      const cragAmp = (24 + 135 * orogenWeight * (0.45 + 0.75 * hardFactor)) * Math.min(1.5, activity);
-      const detailAmp = 10 + 46 * orogenWeight;
-      delta += ridged * cragAmp + detail * detailAmp;
+      const cragAmp = (34 + 148 * orogenWeight * (0.45 + 0.75 * hardFactor)) * Math.min(1.5, activity);
+      const detailAmp = 14 + 50 * orogenWeight;
+      landDelta += ridged * cragAmp + detail * detailAmp;
 
-      // Strata benches / cuestas: hard caprock beds stand proud as subtle ledges on slopes
+      // Strata benches / cuestas / mesas: hard caprock beds stand proud as crisp ledges on slopes & plateaus
       if (strataBenchAmp > 0 && baseElev > 10) {
         const landFade = clamp01((baseElev - 10) / 80);
-        // Smooth step-bench accentuation from strataLayer
-        const bench = (sLayer - 0.5) * 2.0 * strataBenchAmp * (0.55 + 0.45 * orogenWeight);
-        delta += bench * landFade;
+        const bench = (sLayer - 0.5) * 2.0 * (strataBenchAmp * 1.35) * (0.65 + 0.45 * orogenWeight);
+        landDelta += bench * landFade;
       }
 
       // Coastal sea cliffs (hard rock) & gentle sandbars/dunes (soft rock) near sea level
       if (baseElev > -120 && baseElev < 110) {
         const coastBell = Math.exp(-(((baseElev + 4) / 58) ** 2));
         if (effHard > 0.58) {
-          // Rocky headlands & coves
-          delta += (ridged * 28 + detail * 16) * coastBell;
+          landDelta += (ridged * 32 + detail * 18) * coastBell;
         } else {
-          // Soft coastal dunes & barrier bars
-          delta += detail * 14 * coastBell;
+          landDelta += detail * 15 * coastBell;
         }
       }
 
@@ -171,13 +174,12 @@ export function applyBasinStrataAndRelief(
             const rimT = (coneT - 0.86) / 0.14;
             coneH -= rimT * rimT * 68 * vScale;
           }
-          delta += coneH;
+          landDelta += coneH;
         }
       }
-    } else {
-      // Subsea shelf & slope micro-relief (subdued)
-      delta += detail * 22 + ridged * 18;
     }
+
+    delta = subseaDelta * (1 - shelfBlend) + landDelta * shelfBlend;
 
     // L1 major river corridor guidance: keep inherited river channel unobstructed & gently incised
     if (corridor > 0.01 && baseElev > 0) {

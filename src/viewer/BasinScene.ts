@@ -11,7 +11,7 @@ export class BasinScene {
   private container: HTMLElement | null = null;
   private renderer: THREE.WebGLRenderer | null = null;
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(45, 1, 0.004, 60);
+  private camera = new THREE.PerspectiveCamera(45, 1, 0.015, 60);
   private controls: OrbitControls | null = null;
 
   private terrainMesh: THREE.Mesh | null = null;
@@ -28,6 +28,7 @@ export class BasinScene {
   private pickCallback: BasinCellPickCallback | null = null;
 
   private animFrameId = 0;
+  private active = false;
   private resizeObserver: ResizeObserver | null = null;
 
   constructor() {
@@ -58,7 +59,8 @@ export class BasinScene {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
-    this.controls.maxPolarAngle = Math.PI * 0.495;
+    // Allow slight upward tilt so 'valley' camera can look up from valley floor toward towering mountain peaks (Important #8)
+    this.controls.maxPolarAngle = Math.PI * 0.56;
     this.controls.minDistance = 0.06;
     this.controls.maxDistance = 4.6;
     this.controls.target.set(0, 0.04, 0);
@@ -72,7 +74,45 @@ export class BasinScene {
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('pointerup', this.onPointerUp);
 
-    this.animate();
+    if (this.active) {
+      this.animate();
+    }
+  }
+
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (active) {
+      this.handleResize();
+      if (this.animFrameId === 0 && this.renderer) {
+        this.animate();
+      }
+    } else if (this.animFrameId !== 0) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = 0;
+    }
+  }
+
+  clear(): void {
+    this.currentState = null;
+    if (this.terrainMesh) {
+      this.scene.remove(this.terrainMesh);
+      this.terrainMesh.geometry.dispose();
+      (this.terrainMesh.material as THREE.Material).dispose();
+      this.terrainMesh = null;
+    }
+    if (this.skirtMesh) {
+      this.scene.remove(this.skirtMesh);
+      this.skirtMesh.geometry.dispose();
+      (this.skirtMesh.material as THREE.Material).dispose();
+      this.skirtMesh = null;
+    }
+    if (this.waterMesh) {
+      this.scene.remove(this.waterMesh);
+      this.waterMesh.geometry.dispose();
+      (this.waterMesh.material as THREE.Material).dispose();
+      this.waterMesh = null;
+    }
   }
 
   onCellPick(cb: BasinCellPickCallback): void {
@@ -132,9 +172,10 @@ export class BasinScene {
       for (let c = Math.floor(W * 0.18); c < Math.floor(W * 0.82); c += stride) {
         const idx = r * W + c;
         const e = state.bedrockMeters[idx] + state.sedimentMeters[idx];
-        // Prefer low river valley floors above sea level
+        // Restrict valley camera vantage to above-sea-level land valleys (Important #8)
+        if (e <= 0) continue;
         const waterBonus = state.waterDepthMeters[idx] > 0.1 ? -140 : 0;
-        const score = Math.max(0, e) + waterBonus;
+        const score = e + waterBonus;
         if (score < lowestValleyScore) {
           lowestValleyScore = score;
           bestCamIdx = idx;
@@ -279,14 +320,14 @@ export class BasinScene {
       cols.push(cb[0], cb[1], cb[2], cBot[0], cBot[1], cBot[2], cBot[0], cBot[1], cBot[2]);
     };
 
-    const step = W > 512 ? 2 : 1;
-    for (let c = 0; c < W - 1; c += step) {
-      const nextC = Math.min(W - 1, c + step);
+    // Always step = 1 so 1024x1024 skirts never leave boundary cliff gaps (Important #7)
+    for (let c = 0; c < W - 1; c++) {
+      const nextC = c + 1;
       pushQuad(nextC, c); // North edge
       pushQuad((H - 1) * W + c, (H - 1) * W + nextC); // South edge
     }
-    for (let r = 0; r < H - 1; r += step) {
-      const nextR = Math.min(H - 1, r + step);
+    for (let r = 0; r < H - 1; r++) {
+      const nextR = r + 1;
       pushQuad(r * W, nextR * W); // West edge
       pushQuad(nextR * W + (W - 1), r * W + (W - 1)); // East edge
     }
@@ -323,7 +364,8 @@ export class BasinScene {
     const H = state.height;
     const scale = this.getHeightScale();
     const half = WORLD_SPAN * 0.5;
-    const step = W > 512 ? 2 : 1;
+    // Always step = 1 so narrow 1-cell rivers at 1024x1024 (31.25m) never fragment (Important #7)
+    const step = 1;
 
     const isWet = (idx: number): boolean => state.waterDepthMeters[idx] > 0.08;
 
@@ -371,10 +413,12 @@ export class BasinScene {
         if (w11) { wetSurfSum += state.waterSurfaceMeters[i11]; wetCnt++; }
         const avgSurf = wetSurfSum / wetCnt;
 
-        const y00 = (w00 ? state.waterSurfaceMeters[i00] : avgSurf) * scale - 0.0002;
-        const y10 = (w10 ? state.waterSurfaceMeters[i10] : avgSurf) * scale - 0.0002;
-        const y01 = (w01 ? state.waterSurfaceMeters[i01] : avgSurf) * scale - 0.0002;
-        const y11 = (w11 ? state.waterSurfaceMeters[i11] : avgSurf) * scale - 0.0002;
+        // Critical #3 fix: never subtract 0.0002 world units (~2.13m at 1.5x!), which buries shallow rivers.
+        // Wet vertices already satisfy waterSurfaceMeters >= elev + 0.08m; polygonOffset prevents z-fighting.
+        const y00 = (w00 ? state.waterSurfaceMeters[i00] : avgSurf) * scale;
+        const y10 = (w10 ? state.waterSurfaceMeters[i10] : avgSurf) * scale;
+        const y01 = (w01 ? state.waterSurfaceMeters[i01] : avgSurf) * scale;
+        const y11 = (w11 ? state.waterSurfaceMeters[i11] : avgSurf) * scale;
 
         const x0 = (c / (W - 1)) * WORLD_SPAN - half;
         const x1 = (c1 / (W - 1)) * WORLD_SPAN - half;
@@ -406,6 +450,9 @@ export class BasinScene {
       transparent: true,
       opacity: 0.76,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
     this.waterMesh = new THREE.Mesh(geo, mat);
     this.waterMesh.renderOrder = 2;
@@ -425,8 +472,10 @@ export class BasinScene {
   private pickCellFromEvent(event: PointerEvent): number | null {
     if (!this.renderer || !this.currentState) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    const rw = Math.max(1, rect.width);
+    const rh = Math.max(1, rect.height);
+    this.pointerNdc.x = ((event.clientX - rect.left) / rw) * 2 - 1;
+    this.pointerNdc.y = -((event.clientY - rect.top) / rh) * 2 + 1;
 
     // Fast O(W+H) heightfield raymarch
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
@@ -468,7 +517,7 @@ export class BasinScene {
       return (state.bedrockMeters[idx] + state.sedimentMeters[idx]) * scale;
     };
 
-    const steps = Math.max(128, Math.min(512, Math.ceil((tExit - tEnter) / (WORLD_SPAN / W))));
+    const steps = Math.max(128, Math.min(Math.max(512, W), Math.ceil((tExit - tEnter) / (WORLD_SPAN / W))));
     const dt = (tExit - tEnter) / steps;
     let prevT = tEnter;
     let prevDiff = oy + dy * prevT - sampleY(ox + dx * prevT, oz + dz * prevT);
@@ -520,6 +569,10 @@ export class BasinScene {
   };
 
   private animate = (): void => {
+    if (!this.active) {
+      this.animFrameId = 0;
+      return;
+    }
     this.animFrameId = requestAnimationFrame(this.animate);
     this.controls?.update();
     if (this.renderer) {
@@ -528,8 +581,11 @@ export class BasinScene {
   };
 
   dispose(): void {
+    this.active = false;
     cancelAnimationFrame(this.animFrameId);
+    this.animFrameId = 0;
     this.resizeObserver?.disconnect();
+    this.clear();
     if (this.renderer) {
       const dom = this.renderer.domElement;
       dom.removeEventListener('pointermove', this.onPointerMove);

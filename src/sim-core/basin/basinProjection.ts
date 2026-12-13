@@ -285,10 +285,13 @@ export function projectRegionToBasinWorkGrid(
       const e1 = region.bedrockMeters[idx1] + region.sedimentMeters[idx1];
       if (e1 <= 0) continue;
 
-      // Find steepest downhill L1 neighbor to know local flow direction
+      // Find steepest downhill L1 neighbor; fallback to higher-flowAccum neighbor on flat floodplains (Important #9)
       let bestC = -1;
       let bestR = -1;
       let bestSlope = 0;
+      let bestFlowC = -1;
+      let bestFlowR = -1;
+      let bestFlowVal = f1;
       for (let d = 0; d < 8; d++) {
         const nr = r1 + DR8[d];
         const nc = c1 + DC8[d];
@@ -301,6 +304,16 @@ export function projectRegionToBasinWorkGrid(
           bestC = nc;
           bestR = nr;
         }
+        const fN = region.flowAccum[nIdx];
+        if ((eN <= 0 && bestFlowVal === f1) || fN > bestFlowVal) {
+          bestFlowVal = fN;
+          bestFlowC = nc;
+          bestFlowR = nr;
+        }
+      }
+      if (bestC < 0) {
+        bestC = bestFlowC;
+        bestR = bestFlowR;
       }
       if (bestC < 0) continue;
 
@@ -349,12 +362,14 @@ export function projectRegionToBasinWorkGrid(
         });
       }
 
-      // Paint soft meandering valley corridor along the L1 river segment
+      // Paint soft meandering valley corridor along the L1 river segment (strided Gaussian brush for ~5x speedup, Minor #10)
       const segCells = Math.max(3, Math.ceil(Math.hypot(x1 - x0, y1 - y0)));
+      const segStep = Math.max(1, Math.min(segCells, Math.round(corridorCells * 0.28)));
       const perpX = segCells > 0 ? -(y1 - y0) / segCells : 0;
       const perpY = segCells > 0 ? (x1 - x0) / segCells : 0;
-      for (let s = 0; s <= segCells; s++) {
-        const t = s / segCells;
+      for (let s = 0; s <= segCells; s += segStep) {
+        const sClamped = s > segCells ? segCells : s;
+        const t = sClamped / segCells;
         const env = Math.sin(t * Math.PI);
         const mx = Math.max(0, Math.min(paddedSize - 1, Math.round(x0 + (x1 - x0) * t)));
         const my = Math.max(0, Math.min(paddedSize - 1, Math.round(y0 + (y1 - y0) * t)));
@@ -372,12 +387,17 @@ export function projectRegionToBasinWorkGrid(
         const cEnd = Math.min(paddedSize - 1, cCenter + corridorCells);
         for (let rr = rStart; rr <= rEnd; rr++) {
           const dY = (rr - cyF) * cellSizeKm;
+          const dY2 = dY * dY;
+          const rowBase = rr * paddedSize;
           for (let cc = cStart; cc <= cEnd; cc++) {
             const dX = (cc - cxF) * cellSizeKm;
-            const w = Math.exp(-(dX * dX + dY * dY) * invW2) * flowStrength;
-            const ci = rr * paddedSize + cc;
+            const w = Math.exp(-(dX * dX + dY2) * invW2) * flowStrength;
+            const ci = rowBase + cc;
             if (w > riverCorridorMask[ci]) riverCorridorMask[ci] = w;
           }
+        }
+        if (s < segCells && s + segStep > segCells) {
+          s = segCells - segStep;
         }
       }
     }
@@ -402,7 +422,8 @@ export function projectRegionToBasinWorkGrid(
           inletMask[rIn * paddedSize + cc] = 1;
         }
       }
-    } else {
+    }
+    if (cand.c === 0 || cand.c === paddedSize - 1) {
       const cIn = cand.c === 0 ? 1 : paddedSize - 2;
       for (let dr = -cand.guardHalf; dr <= cand.guardHalf; dr++) {
         const rr = cand.r + dr;

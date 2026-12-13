@@ -224,7 +224,9 @@ export function computeBasinOverlayColors(
       const sLayer = state.strataLayer[i];
       const bandShade = 0.76 + sLayer * 0.42;
 
-      // Per-layer physically motivated albedo colors
+      // Per-layer physically motivated albedo colors with strata & sediment depth nuance
+      const sedTint = Math.min(1, state.sedimentMeters[i] / 12);
+      const strataContrast = 0.88 + sLayer * 0.24;
       const bedCol: [number, number, number] = [
         Math.min(1, rockBase[0] * bandShade),
         Math.min(1, rockBase[1] * bandShade),
@@ -235,8 +237,16 @@ export function computeBasinOverlayColors(
         rockBase[1] * 0.80 + 0.07,
         rockBase[2] * 0.76 + 0.06,
       ];
-      const grvCol: [number, number, number] = [0.76, 0.70, 0.54];
-      const allCol: [number, number, number] = [0.34, 0.44, 0.27];
+      const grvCol: [number, number, number] = [
+        Math.min(1, (0.72 + sedTint * 0.08) * strataContrast),
+        Math.min(1, (0.64 + sedTint * 0.07) * strataContrast),
+        Math.min(1, (0.48 + sedTint * 0.05) * strataContrast),
+      ];
+      const allCol: [number, number, number] = [
+        0.30 + sedTint * 0.06,
+        0.41 + sedTint * 0.05,
+        0.24 + sedTint * 0.04,
+      ];
       const grsCol = lerpRgb([0.52, 0.62, 0.30], biomeBase, 0.55);
       const forCol = lerpRgb([0.16, 0.34, 0.17], biomeBase, 0.45);
       const snwCol: [number, number, number] = [0.94, 0.96, 0.99];

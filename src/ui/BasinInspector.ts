@@ -20,6 +20,11 @@ export class BasinInspector {
     this.pinnedCell = cellIndex;
   }
 
+  clear(): void {
+    this.pinnedCell = null;
+    this.el.innerHTML = `<div class="ts-section-title">L2 地点インスペクター</div><div class="ts-status">盆地・渓谷地形にカーソルを合わせるかクリックして調査</div>`;
+  }
+
   update(
     state: BasinGridState | null,
     profile: WorldviewProfile,
@@ -32,8 +37,8 @@ export class BasinInspector {
 
     const row = Math.floor(idx / state.width);
     const col = idx - row * state.width;
-    const xKm = (col - state.width * 0.5) * state.cellSizeKm;
-    const yKm = (state.height * 0.5 - row) * state.cellSizeKm;
+    const xKm = (col - (state.width - 1) * 0.5) * state.cellSizeKm;
+    const yKm = ((state.height - 1) * 0.5 - row) * state.cellSizeKm;
 
     const bedrock = state.bedrockMeters[idx];
     const sediment = state.sedimentMeters[idx];

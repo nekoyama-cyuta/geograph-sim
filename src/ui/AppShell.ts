@@ -385,9 +385,11 @@ export class AppShell {
     this.cancelBtn.addEventListener('click', () => {
       this.activeGenId++;
       this.worker.cancel();
+      this.progressBarEl.style.width = '0%';
       this.statusEl.textContent = 'キャンセルしました';
       this.cancelBtn.disabled = true;
       this.generateBtn.disabled = false;
+      this.drillBtn.disabled = !(this.currentState && this.selectedPlanetCell !== null);
     });
 
     this.drillBtn.addEventListener('click', () => {
@@ -417,9 +419,15 @@ export class AppShell {
     this.regionCancelBtn.addEventListener('click', () => {
       this.activeGenId++;
       this.worker.cancel();
+      this.regionProgressBarEl.style.width = '0%';
       this.regionStatusEl.textContent = 'キャンセルしました';
       this.regionCancelBtn.disabled = true;
       this.regionGenerateBtn.disabled = false;
+      this.basinDrillBtn.disabled = !(
+        this.currentRegionState &&
+        this.selectedRegionCol !== null &&
+        this.selectedRegionRow !== null
+      );
     });
 
     this.basinDrillBtn.addEventListener('click', () => {
@@ -457,6 +465,7 @@ export class AppShell {
     this.basinCancelBtn.addEventListener('click', () => {
       this.activeGenId++;
       this.worker.cancel();
+      this.basinProgressBarEl.style.width = '0%';
       this.basinStatusEl.textContent = 'キャンセルしました';
       this.basinCancelBtn.disabled = true;
       this.basinGenerateBtn.disabled = false;
@@ -502,8 +511,14 @@ export class AppShell {
     this.worker.cancel();
     this.cancelBtn.disabled = true;
     this.generateBtn.disabled = false;
+    this.drillBtn.disabled = !(this.currentState && this.selectedPlanetCell !== null);
     this.regionCancelBtn.disabled = true;
     this.regionGenerateBtn.disabled = false;
+    this.basinDrillBtn.disabled = !(
+      this.currentRegionState &&
+      this.selectedRegionCol !== null &&
+      this.selectedRegionRow !== null
+    );
     this.basinCancelBtn.disabled = true;
     this.basinGenerateBtn.disabled = false;
   }
@@ -528,6 +543,11 @@ export class AppShell {
     this.planetViewportEl.style.display = mode === 'planet' ? 'block' : 'none';
     this.regionViewportEl.style.display = mode === 'region' ? 'block' : 'none';
     this.basinViewportEl.style.display = mode === 'basin' ? 'block' : 'none';
+
+    // Pause hidden WebGL render loops to eliminate wasted GPU work (Important #6)
+    this.planetScene.setActive(mode === 'planet');
+    this.regionScene.setActive(mode === 'region');
+    this.basinScene.setActive(mode === 'basin');
 
     if (mode === 'planet') {
       badge.textContent = 'Phase 2B · L0 惑星';
@@ -598,20 +618,30 @@ export class AppShell {
     const W = region.width;
     const H = region.height;
     const margin = Math.max(4, Math.ceil((BASIN_SPAN_KM * 0.5) / Math.max(0.05, region.cellSizeKm)) + 4);
+    const reliefSpan = Math.max(4, Math.round(12 / Math.max(0.25, region.cellSizeKm)));
     let bestC = W >> 1;
     let bestR = H >> 1;
     let bestScore = -1e9;
 
-    const stride = Math.max(2, Math.floor(W / 96));
+    const stride = Math.max(2, Math.floor(W / 80));
     for (let r = margin; r < H - margin; r += stride) {
       for (let c = margin; c < W - margin; c += stride) {
         const idx = r * W + c;
         const e = region.bedrockMeters[idx] + region.sedimentMeters[idx];
-        if (e > 40 && e < 1800 && region.isLake[idx] === 0) {
-          const flowScore = Math.log10(1 + region.flowAccum[idx]) * 240;
-          const slopeScore = Math.min(280, ((region.slopeRad[idx] * 180) / Math.PI) * 30);
-          const elevScore = 300 - Math.abs(e - 480) * 0.35;
-          const score = flowScore + slopeScore + elevScore;
+        if (e > 60 && e < 2400 && region.isLake[idx] === 0) {
+          // Measure local 24km relief amplitude around candidate so we showcase dramatic valleys & ridges
+          const eN = region.bedrockMeters[Math.max(0, r - reliefSpan) * W + c];
+          const eS = region.bedrockMeters[Math.min(H - 1, r + reliefSpan) * W + c];
+          const eW = region.bedrockMeters[r * W + Math.max(0, c - reliefSpan)];
+          const eE = region.bedrockMeters[r * W + Math.min(W - 1, c + reliefSpan)];
+          const localRelief = Math.max(e, eN, eS, eW, eE) - Math.min(e, eN, eS, eW, eE);
+          const reliefScore = Math.min(620, localRelief * 0.72);
+          const slopeScore = Math.min(360, ((region.slopeRad[idx] * 180) / Math.PI) * 55);
+          // Capped river flow bonus so scenic mountain/valley rivers beat flat desert megaflows
+          const flowScore = Math.min(340, Math.log10(1 + region.flowAccum[idx]) * 85);
+          // Favor vegetated/varied climate over barren flat desert when available
+          const climateScore = Math.min(240, region.precipMmYr[idx] * 0.28);
+          const score = reliefScore + slopeScore + flowScore + climateScore;
           if (score > bestScore) {
             bestScore = score;
             bestC = c;
@@ -717,12 +747,17 @@ export class AppShell {
       );
       this.currentPlanetLevel = level;
       this.currentState = res.state;
-      // Clear downstream L1/L2 cached tiers when a brand-new L0 planet is generated
+      // Clear downstream L1/L2 cached tiers & 3D meshes/panels when a brand-new L0 planet is generated (Important #5)
       this.currentRegionState = null;
       this.currentBasinState = null;
       this.selectedRegionCol = null;
       this.selectedRegionRow = null;
-      this.regionScene.clearSelectionFootprint();
+      this.regionScene.clear();
+      this.regionInspector.clear();
+      this.regionDiagnosticsPanel.update(null);
+      this.basinScene.clear();
+      this.basinInspector.clear();
+      this.basinDiagnosticsPanel.update(null);
       this.updateBreadcrumbs();
 
       this.inspector.setPinned(null);
@@ -749,6 +784,7 @@ export class AppShell {
       if (genId === this.activeGenId) {
         this.cancelBtn.disabled = true;
         this.generateBtn.disabled = false;
+        this.drillBtn.disabled = !(this.currentState && this.selectedPlanetCell !== null);
       }
     }
   }
@@ -789,6 +825,9 @@ export class AppShell {
 
       this.currentRegionState = res.state;
       this.currentBasinState = null;
+      this.basinScene.clear();
+      this.basinInspector.clear();
+      this.basinDiagnosticsPanel.update(null);
       this.updateBreadcrumbs();
 
       this.regionInspector.setPinned(null);
@@ -814,6 +853,11 @@ export class AppShell {
       if (genId === this.activeGenId) {
         this.regionCancelBtn.disabled = true;
         this.regionGenerateBtn.disabled = false;
+        this.basinDrillBtn.disabled = !(
+          this.currentRegionState &&
+          this.selectedRegionCol !== null &&
+          this.selectedRegionRow !== null
+        );
       }
     }
   }

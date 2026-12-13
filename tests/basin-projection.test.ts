@@ -106,4 +106,49 @@ describe('L1 -> L2 Catmull-Rom Bicubic Projection & River Inheritance', () => {
     expect(maxCorridor).toBeGreaterThan(0.5);
     expect(totalInflow).toBeGreaterThan(30000);
   });
+
+  it('inherits flat-floodplain L1 rivers where raw slope <= 0 via flowAccum fallback (Important #9)', () => {
+    const region = createEmptyRegionState({
+      centerCellIndex: 0,
+      centerLat: 0.3,
+      centerLon: 0.3,
+      spanKm: 512,
+      resolution: 64,
+      haloCells: 8,
+      seed: 'flat-riv',
+    });
+    const W = region.width;
+    for (let r = 0; r < W; r++) {
+      for (let c = 0; c < W; c++) {
+        const idx = r * W + c;
+        region.bedrockMeters[idx] = 120;
+        region.sedimentMeters[idx] = 10;
+        if (c === 32) {
+          region.flowAccum[idx] = 8000 + r * 400;
+        }
+      }
+    }
+
+    const work = projectRegionToBasinWorkGrid(
+      region,
+      {
+        centerCol: 32,
+        centerRow: 32,
+        spanKm: 32,
+        resolution: 64,
+        haloCells: 8,
+        seed: 'flat-riv',
+      },
+      6371,
+    );
+
+    let maxInflow = 0;
+    let corridorCount = 0;
+    for (let i = 0; i < work.cellCount; i++) {
+      if (work.boundaryInflow[i] > maxInflow) maxInflow = work.boundaryInflow[i];
+      if (work.riverCorridorMask[i] > 0.1) corridorCount++;
+    }
+    expect(maxInflow).toBeGreaterThan(5000);
+    expect(corridorCount).toBeGreaterThan(10);
+  });
 });

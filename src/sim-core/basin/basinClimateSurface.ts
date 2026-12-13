@@ -127,7 +127,7 @@ export function computeBasinClimateAndSurface(
       const norm = Math.sqrt(dzdx * dzdx + dzdy * dzdy + 1);
       // Outward terrain normal pointing South: row increases southward, so south-facing slope has dzdy < 0 -> -dzdy > 0
       const nSouth = -dzdy / norm;
-      const aspect = h > 0 ? clamp(nSouth * hemiSign * latWeight * 2.4, -1, 1) : 0;
+      const aspect = h > 0 && isLake[idx] === 0 ? clamp(nSouth * hemiSign * latWeight * 2.4, -1, 1) : 0;
       solarAspect[idx] = aspect;
 
       const hPos = h > 0 ? h : 0;

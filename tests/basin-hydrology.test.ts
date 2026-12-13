@@ -157,4 +157,90 @@ describe('L2 Hydrology, Kahn Flow Conservation & Real-Width River Channels', () 
     applyRealWidthRiverChannels(work, hydroLand);
     expect(Number.isFinite(work.flowAccum[0])).toBe(true);
   });
+
+  it('never carves inland lowland rivers below sea level (0m) and never breaches lake spill rims (Critical #1 & #2, Important #4)', () => {
+    const region = createEmptyRegionState({
+      centerCellIndex: 0, centerLat: 0.25, centerLon: 0.25, spanKm: 512, resolution: 64, haloCells: 8, seed: 'hyd-crit',
+    });
+    const work = projectRegionToBasinWorkGrid(
+      region,
+      { centerCol: 32, centerRow: 32, spanKm: 4, resolution: 64, haloCells: 8, seed: 'hyd-crit' },
+      6371,
+    );
+    const N = work.paddedSize;
+
+    // Case A: Lowland coastal plain (elev 3..12 m) carrying a huge river (depthM ~ 8m) -> must stay > 0m so it is NOT misclassified as Ocean!
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const idx = r * N + c;
+        const dx = Math.abs(c - N / 2);
+        work.bedrockMeters[idx] = 10 - r * 0.08 + dx * 0.4;
+        work.sedimentMeters[idx] = 1.0;
+        work.precipMmYr[idx] = 900;
+        work.boundaryInflow[idx] = 0;
+        work.inletMask[idx] = 0;
+      }
+    }
+    const midC = N >> 1;
+    work.boundaryInflow[midC] = 90000;
+    work.inletMask[midC] = 1;
+
+    const hydroLow = computeBasinHydrology(work, standardFantasyProfile, true);
+    applyRealWidthRiverChannels(work, hydroLow);
+
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const idx = r * N + c;
+        const elev = work.bedrockMeters[idx] + work.sedimentMeters[idx];
+        // Every originally-land cell must remain strictly > 0m
+        if (elev <= 0) {
+          throw new Error(`Lowland inland river carved below sea level (${elev}m) at (${c}, ${r})`);
+        }
+      }
+    }
+
+    // Case B: Enclosed humid lake bowl at 220m with spill rim at 320m -> spill rim must NOT be breached below lake surface
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const idx = r * N + c;
+        const dist = Math.hypot(r - N / 2, c - N / 2);
+        work.bedrockMeters[idx] = dist < 14 ? 220 : 320 - r * 0.1;
+        work.sedimentMeters[idx] = 0;
+        work.precipMmYr[idx] = 1100;
+        work.boundaryInflow[idx] = 0;
+        work.inletMask[idx] = 0;
+      }
+    }
+    // Inject strong river inflow into the lake so its spillway exceeds FLOW_THRESH
+    work.boundaryInflow[(N >> 1) * N + (N >> 1)] = 15000;
+    const hydroLake = computeBasinHydrology(work, standardFantasyProfile, true);
+    let lakeSurface = 0;
+    for (let i = 0; i < work.cellCount; i++) {
+      if (work.isLake[i] === 1 && work.waterSurfaceMeters[i] > lakeSurface) {
+        lakeSurface = work.waterSurfaceMeters[i];
+      }
+    }
+    expect(lakeSurface).toBeGreaterThan(300);
+    applyRealWidthRiverChannels(work, hydroLake);
+
+    // Check every immediate non-lake neighbor of a lake cell (the spill rim) did NOT drop > 15m below lakeSurface
+    const DR = [-1, -1, -1, 0, 0, 1, 1, 1];
+    const DC = [-1, 0, 1, -1, 1, -1, 0, 1];
+    for (let r = 1; r < N - 1; r++) {
+      for (let c = 1; c < N - 1; c++) {
+        const idx = r * N + c;
+        if (work.isLake[idx] !== 1) continue;
+        for (let d = 0; d < 8; d++) {
+          const nb = (r + DR[d]) * N + (c + DC[d]);
+          if (work.isLake[nb] === 0) {
+            const nbSurf = work.waterSurfaceMeters[nb];
+            // Water surface at the spillway must stay close to lakeSurface (not dragged down to lakebed 220m!)
+            if (nbSurf < lakeSurface - 20) {
+              throw new Error(`Lake spill rim breached: nbSurf=${nbSurf}m vs lakeSurface=${lakeSurface}m`);
+            }
+          }
+        }
+      }
+    }
+  });
 });

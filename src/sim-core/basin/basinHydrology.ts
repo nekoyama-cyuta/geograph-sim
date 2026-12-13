@@ -6,6 +6,7 @@ export interface BasinHydrologyResult {
   readonly drainageElev: Float32Array;
   readonly receiver: Int32Array;
   readonly topoOrder: Int32Array;
+  readonly topoCount: number;
 }
 
 const DR = [-1, -1, -1, 0, 0, 1, 1, 1];
@@ -308,7 +309,7 @@ export function computeBasinHydrology(
       }
 
       const avgPrecip = tail > 0 ? precipSum / tail : 0;
-      if (tail >= minLakeCells && avgPrecip >= 120) {
+      if (tail >= minLakeCells && avgPrecip >= 280) {
         for (let k = 0; k < tail; k++) {
           const cIdx = compQueue[k];
           work.isLake[cIdx] = 1;
@@ -361,7 +362,7 @@ export function computeBasinHydrology(
     recomputeSlopeAndMoisture(work);
   }
 
-  return { drainageElev, receiver, topoOrder };
+  return { drainageElev, receiver, topoOrder, topoCount: tTail };
 }
 
 /**
@@ -384,24 +385,32 @@ export function applyRealWidthRiverChannels(
     rawElev[i] = work.bedrockMeters[i] + work.sedimentMeters[i];
   }
 
-  // Compute monotonically non-increasing reference water surface along each D8 river reach
+  // Compute monotonically non-increasing reference water surface along each D8 river reach.
+  // Critical #2 fix: initialize lakes from their spill waterSurfaceMeters (never submerged lakebed rawElev!)
+  // and iterate only valid topoOrder entries (0..hydro.topoCount).
   const riverRefSurf = new Float32Array(cellCount);
   for (let i = 0; i < cellCount; i++) {
-    riverRefSurf[i] = Math.max(0.15, rawElev[i]);
+    riverRefSurf[i] =
+      work.isLake[i] === 1
+        ? Math.max(0.2, work.waterSurfaceMeters[i])
+        : Math.max(0.2, rawElev[i]);
   }
-  const { topoOrder, receiver } = hydro;
-  for (let k = 0; k < cellCount; k++) {
+  const { topoOrder, topoCount, receiver } = hydro;
+  for (let k = 0; k < topoCount; k++) {
     const u = topoOrder[k];
     const rec = receiver[u];
     if (rec >= 0 && rawElev[u] > 0 && rawElev[rec] > 0) {
-      if (riverRefSurf[rec] > riverRefSurf[u]) {
-        riverRefSurf[rec] = riverRefSurf[u];
+      // Do not propagate submerged depression bottoms below the downstream rim unless u is already a true river/lake surface
+      const uSurf = work.isLake[u] === 1 ? Math.max(riverRefSurf[u], work.waterSurfaceMeters[u]) : riverRefSurf[u];
+      if (work.isLake[rec] === 0 && riverRefSurf[rec] > uSurf) {
+        riverRefSurf[rec] = Math.max(uSurf, rawElev[rec] - 12);
       }
     }
   }
 
   const bestDepth = new Float32Array(cellCount);
   const bestSurf = new Float32Array(cellCount);
+  const isCenterline = new Uint8Array(cellCount);
   const fpWeight = new Float32Array(cellCount);
   const fpTargetElev = new Float32Array(cellCount);
 
@@ -419,7 +428,8 @@ export function applyRealWidthRiverChannels(
       const widthM = clamp(8.0 * Math.pow(qM3s, 0.45), 15, 1600);
       const depthM = clamp(0.45 * Math.pow(qM3s, 0.35), 0.5, 28);
       const halfWidthM = widthM * 0.5;
-      const refSurf = Math.max(0.2, riverRefSurf[idx]);
+      const refSurf = Math.max(0.25, riverRefSurf[idx]);
+      isCenterline[idx] = 1;
 
       // Small stream narrower than 0.7 cells still marks its own centerline channel
       const rChan = widthM >= cellSizeM * 0.7 ? Math.min(16, Math.ceil(halfWidthM / cellSizeM)) : 0;
@@ -431,6 +441,9 @@ export function applyRealWidthRiverChannels(
       const cMin = Math.max(0, c - rFP);
       const cMax = Math.min(N - 1, c + rFP);
 
+      // Important #4 fix: tighten lateral bank gate so sheer canyon walls aren't notched into wetted ledges
+      const maxBankAboveSurf = Math.min(22, depthM * 1.35 + 8);
+
       for (let nr = rMin; nr <= rMax; nr++) {
         const nRowOff = nr * N;
         const dy = (nr - r) * cellSizeM;
@@ -441,8 +454,7 @@ export function applyRealWidthRiverChannels(
           const distM = Math.hypot(dx, dy);
 
           if (j === idx || (rChan > 0 && distM <= halfWidthM)) {
-            // Avoid cutting laterally through sheer mountain walls far above river level
-            if (j !== idx && rawElev[j] > refSurf + 26 + depthM * 1.6) continue;
+            if (j !== idx && rawElev[j] > refSurf + maxBankAboveSurf) continue;
             const u = halfWidthM > 0 ? Math.min(1, distM / halfWidthM) : 0;
             // Smooth parabolic U-shaped channel cross-section
             const localDepth = depthM * Math.max(0.24, 1 - 0.78 * u * u);
@@ -482,8 +494,10 @@ export function applyRealWidthRiverChannels(
     const dChan = bestDepth[i];
     if (dChan > 0) {
       const surf = bestSurf[i];
-      // Prevent carving below sea level far inland unless near coast, and cap extreme wall cuts
-      const targetBed = Math.max(surf - dChan, raw - Math.min(28, dChan * 1.5 + 10));
+      // Critical #1 fix: enforce strictly positive sea-level floor for inland riverbeds so they are
+      // never misclassified as Ocean (elev <= 0) or create fake inland CoastalBeaches.
+      const minInlandBed = raw > 0.5 ? 0.15 : 0.03;
+      const targetBed = Math.max(minInlandBed, surf - dChan, raw - Math.min(28, dChan * 1.5 + 10));
       const carve = raw - targetBed;
       if (carve > 0) {
         const sedRemove = Math.min(work.sedimentMeters[i], carve);
@@ -493,21 +507,32 @@ export function applyRealWidthRiverChannels(
           work.bedrockMeters[i] -= bedRemove;
         }
       }
-      // Deposit thin riverbed gravel/alluvium while preserving carved bed elevation
-      const finalElev = work.bedrockMeters[i] + work.sedimentMeters[i];
-      const finalSurf = Math.max(finalElev + Math.min(dChan, 0.35), surf);
-      work.waterSurfaceMeters[i] = finalSurf;
-      work.waterDepthMeters[i] = Math.max(0, finalSurf - finalElev);
       if (work.sedimentMeters[i] < 0) work.sedimentMeters[i] = 0;
+      const finalElev = work.bedrockMeters[i] + work.sedimentMeters[i];
+
+      // Important #4 fix: lateral wall cells that remain above river surface stay dry instead of
+      // receiving perched 0.35m water sheets; centerline river cells always carry flowing water.
+      if (isCenterline[i] === 1) {
+        const finalSurf = Math.max(finalElev + Math.min(dChan, 0.45), surf);
+        work.waterSurfaceMeters[i] = finalSurf;
+        work.waterDepthMeters[i] = Math.max(0, finalSurf - finalElev);
+      } else if (surf > finalElev + 0.05) {
+        work.waterSurfaceMeters[i] = surf;
+        work.waterDepthMeters[i] = surf - finalElev;
+      } else {
+        work.waterSurfaceMeters[i] = finalElev;
+        work.waterDepthMeters[i] = 0;
+      }
     } else if (fpWeight[i] > 0) {
-      // Gentle alluvial floodplain smoothing & silt deposit (strictly non-negative sediment)
+      // Gentle alluvial floodplain smoothing & silt deposit (strictly non-negative sediment & > 0m land floor)
       const target = fpTargetElev[i] / fpWeight[i];
       const blend = Math.min(0.45, fpWeight[i]);
       const diff = target - raw;
       if (diff > 0) {
         work.sedimentMeters[i] += Math.min(4.5, diff * blend);
       } else {
-        const trim = Math.min(3.5, -diff * blend * 0.5);
+        const minLand = raw > 0.5 ? 0.2 : 0.04;
+        const trim = Math.min(3.5, -diff * blend * 0.5, Math.max(0, raw - minLand));
         const sedRem = Math.min(work.sedimentMeters[i], trim);
         work.sedimentMeters[i] -= sedRem;
         work.bedrockMeters[i] -= trim - sedRem;
