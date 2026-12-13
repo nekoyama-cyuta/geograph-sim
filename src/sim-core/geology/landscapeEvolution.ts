@@ -391,7 +391,13 @@ export function stepGeologicalEpoch(
         const j = nr * N + nc;
         const elevJ = drainageElev[j];
         if (elevJ < elevI) {
-          const sl = (elevI - elevJ) / DIST_MULT[d];
+          // Subtle coherent spherical anisotropy breaker on hillslopes (>~2.5 deg) breaks D8 45/90-deg
+          // parallel comb grooves into organic branching dendritic valleys while keeping flat alluvial
+          // plains true to steepest descent and strictly preserving elevJ < elevI (DAG guaranteed).
+          const rawSl = (elevI - elevJ) / DIST_MULT[d];
+          const slopeWeight = Math.min(1, rawSl / (cellSizeM * 0.045));
+          const biasMult = 1 + slopeWeight * (0.22 * meanderBias[j] - 0.18);
+          const sl = rawSl * biasMult;
           if (sl > bestSlope) {
             bestSlope = sl;
             bestRec = j;
@@ -636,19 +642,27 @@ export function stepGeologicalEpoch(
           if (e1 > 0) dSed[n1] += e1 * invSum;
           if (e2 > 0) dSed[n2] += e2 * invSum;
           if (e3 > 0) dSed[n3] += e3 * invSum;
-        } else if (precipMmYr[idx] > 450 && hardness[idx] < 0.72) {
-          // Gentle humid hillslope soil creep (arid zones skip this -> angular mesas & scarps persist)
+        } else {
+          // Humid hillslope soil creep + subtle universal crest rounding:
+          // softens 1-cell razor fins into broad-shouldered spurs while preserving arid scarps & alluvial plains
           const avgNb = (rawElev[n0] + rawElev[n1] + rawElev[n2] + rawElev[n3]) * 0.25;
           const lap = avgNb - h;
-          const creepK = Math.min(0.10, ((precipMmYr[idx] - 450) / 1600) * 0.10) * Math.min(1.5, dtMyr * 6);
-          const dc = lap * creepK;
-          if (dc > 0) {
-            dSed[idx] += dc;
-          } else {
-            const rem = Math.min(Math.max(0, h - 0.18), -dc);
-            const fromSed = Math.min(sedimentMeters[idx], rem);
-            dSed[idx] -= fromSed;
-            dBed[idx] -= (rem - fromSed) * 0.45;
+          const isHumidSoft = precipMmYr[idx] > 450 && hardness[idx] < 0.78;
+          const humidK = isHumidSoft
+            ? Math.min(0.11, ((precipMmYr[idx] - 450) / 1500) * 0.11)
+            : 0;
+          // Arid/hard rock only gets subtle convex crest rounding (lap < 0), preserving angular cliffs & valleys
+          const creepK = (lap < 0 ? Math.max(0.028, humidK) : humidK) * Math.min(1.5, dtMyr * 6);
+          if (creepK > 0) {
+            const dc = lap * creepK;
+            if (dc > 0) {
+              dSed[idx] += dc;
+            } else {
+              const rem = Math.min(Math.max(0, h - 0.18), -dc);
+              const fromSed = Math.min(sedimentMeters[idx], rem);
+              dSed[idx] -= fromSed;
+              dBed[idx] -= (rem - fromSed) * 0.5;
+            }
           }
         }
       }

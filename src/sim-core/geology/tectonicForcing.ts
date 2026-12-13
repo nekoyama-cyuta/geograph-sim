@@ -110,19 +110,18 @@ export function createTectonicForcingSampler(
       const orogenVigor = (0.48 + 0.52 * Math.max(l0Boost, elevBoost * 0.75)) * activity;
 
       // Asymmetric horst/graben partitioning:
-      // - Horst (faultSharp > 0): strong mountain uplift (+240 .. +860 m/Myr) -> dissected ranges & rock ridges
-      // - Graben (faultSharp <= 0): gentle subsidence/calm (-85 .. +20 m/Myr) -> flat sediment-filled alluvial plains!
+      // - Horst (faultSharp > 0): realistic alpine uplift (+180 .. +540 m/Myr) -> dissected ranges & rock ridges
+      // - Graben (faultSharp <= 0): gentle subsidence/calm (-75 .. +15 m/Myr) -> flat sediment-filled alluvial plains!
       let uBlock: number;
       if (faultSharp > 0) {
-        // Secondary sub-range ridges inside the uplifted block
         const ridgeMod = 0.72 + 0.42 * (0.5 + 0.5 * b2);
-        uBlock = Math.pow(faultSharp, 1.15) * (420 + 440 * orogenVigor) * ridgeMod;
+        uBlock = Math.pow(faultSharp, 1.15) * (250 + 270 * orogenVigor) * ridgeMod;
       } else {
         const sub = -faultSharp;
-        uBlock = -Math.pow(sub, 1.25) * (45 + 65 * orogenVigor) + baseL0Uplift * 0.08;
+        uBlock = -Math.pow(sub, 1.25) * (40 + 55 * orogenVigor) + baseL0Uplift * 0.06;
       }
 
-      const regionalDrift = clamp(baseL0Uplift * 0.22, -40, 120);
+      const regionalDrift = clamp(baseL0Uplift * 0.16, -35, 85);
       return (uBlock + regionalDrift) * landWeight;
     },
 
