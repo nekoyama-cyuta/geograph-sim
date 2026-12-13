@@ -317,4 +317,64 @@ describe('Hydrostatic Sea/Lakes, Downstream Flow & Physical Waterfalls', () => {
     const baseElevAfter = work.bedrockMeters[32 * N + 32] + work.sedimentMeters[32 * N + 32];
     expect(baseElevAfter).toBeLessThan(baseElevBefore - 0.5);
   });
+
+  it('produces zero staircase water blocks or false waterfalls on a smoothly sloping wide L4 mountain river', () => {
+    const N = 80;
+    const work = makeSyntheticFieldWorkGrid(N, 0.02); // ~0.28 m/cell (L4 close-up scale!)
+    const cellM = work.cellSizeKm * 1000;
+
+    // Wide smooth valley river sloping steadily at 8% (no rock cliff!), with inherited broad river surface
+    for (let r = 0; r < N; r++) {
+      const riverSurfAtR = 440 - r * cellM * 0.08;
+      for (let c = 0; c < N; c++) {
+        const idx = r * N + c;
+        const dc = Math.abs(c - 40) * cellM;
+        if (dc <= 6.5) {
+          // Smooth U-shaped channel bed (~1.8m deep at center) + small bankside bump on one side
+          const u = dc / 6.5;
+          const bed = riverSurfAtR - 1.8 * (1 - u * u) + (c === 35 ? 0.45 : 0);
+          work.bedrockMeters[idx] = bed;
+          work.inheritedWaterSurf[idx] = riverSurfAtR;
+          work.inheritedWaterDepth[idx] = Math.max(0, riverSurfAtR - bed);
+        } else {
+          work.bedrockMeters[idx] = riverSurfAtR + 0.4 + (dc - 6.5) * 0.35;
+        }
+      }
+    }
+
+    // Large inherited river discharge entering from north rim (would previously stamp giant circular staircase slabs!)
+    work.inletMask[40] = 1;
+    work.boundaryInflow[40] = 420;
+    work.inletMask[35] = 1;
+    work.boundaryInflow[35] = 180;
+
+    computeFieldHydrologyAndRapids(work, standardFantasyProfile);
+
+    let falseWaterfallCells = 0;
+    let maxAdjWaterJumpM = 0;
+    let wetCount = 0;
+
+    for (let r = 6; r < N - 6; r++) {
+      for (let c = 6; c < N - 6; c++) {
+        const idx = r * N + c;
+        if (work.waterDepthMeters[idx] <= 0.05) continue;
+        wetCount++;
+        if (work.waterfallDropMeters[idx] > 0) falseWaterfallCells++;
+        const s = work.waterSurfaceMeters[idx];
+        const nbR = idx + 1;
+        const nbD = idx + N;
+        if (work.waterDepthMeters[nbR] > 0.05) {
+          maxAdjWaterJumpM = Math.max(maxAdjWaterJumpM, Math.abs(s - work.waterSurfaceMeters[nbR]));
+        }
+        if (work.waterDepthMeters[nbD] > 0.05) {
+          maxAdjWaterJumpM = Math.max(maxAdjWaterJumpM, Math.abs(s - work.waterSurfaceMeters[nbD]));
+        }
+      }
+    }
+
+    expect(wetCount).toBeGreaterThan(200);
+    expect(falseWaterfallCells).toBe(0);
+    // Smooth continuous slope (~0.02m/cell) — ZERO meter-scale staircase walls!
+    expect(maxAdjWaterJumpM).toBeLessThan(0.28);
+  });
 });

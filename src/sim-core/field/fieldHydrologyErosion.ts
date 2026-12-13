@@ -697,33 +697,27 @@ export function computeFieldHydrologyAndRapids(
     }
   }
 
-  // Sculpt real-width L3/L4 streams/rivers, waterfalls, plunge pools & merge inherited river water smoothly
+  // Sculpt real-width L3/L4 streams/rivers with continuous distance-weighted cross-section surfaces
+  // (eliminates circular-disk staircase water blocks on steep wide rivers!)
   const bestDepth = new Float32Array(cellCount);
-  const bestSurf = new Float32Array(cellCount);
-  const bestBedSlope = new Float32Array(cellCount);
-  const bestDirX = new Float32Array(cellCount);
-  const bestDirZ = new Float32Array(cellCount);
-  const bestFallDrop = new Float32Array(cellCount);
+  const surfSum = new Float32Array(cellCount);
+  const surfW = new Float32Array(cellCount);
+  const slopeSum = new Float32Array(cellCount);
+  const dirXSum = new Float32Array(cellCount);
+  const dirZSum = new Float32Array(cellCount);
   const isCenterline = new Uint8Array(cellCount);
   const FLOW_THRESH = 25; // ~0.8 m^3/s creek shows real width at 2m/px!
   // Physical meter cap (~120 m half-width) rather than fixed cell count so 512 & 1024 keep identical river widths (I4)
   const maxChanCells = Math.max(8, Math.min(96, Math.ceil(120 / cellSizeM)));
 
-  // First compute per-cell downstream flow direction & cumulative waterfall cascade drop along D8 reaches
+  // Per-cell D8 downstream direction for centerline river cells
   const reachDirX = new Float32Array(cellCount);
   const reachDirZ = new Float32Array(cellCount);
-  const reachDropM = new Float32Array(cellCount);
-  const cascadeAccumDrop = new Float32Array(cellCount);
-  const plungePools: Array<{ r: number; c: number; dropM: number; widthM: number; baseSurf: number }> = [];
-  const minCascadeSlope = work.spanKm < 0.3 ? 0.24 : 0.28;
-  const minFallDropM = work.spanKm < 0.3 ? 0.55 : 1.4;
-
   for (let k = 0; k < topoCount; k++) {
     const u = topoOrder[k];
     if (work.flowAccum[u] < FLOW_THRESH || rawElev[u] <= 0 || work.isLake[u] === 1) continue;
     const rec = receiver[u];
     if (rec < 0) continue;
-
     const ur = (u / N) | 0;
     const uc = u - ur * N;
     const rr = (rec / N) | 0;
@@ -733,50 +727,6 @@ export function computeFieldHydrologyAndRapids(
     const dLen = Math.hypot(ddx, ddz) || 1;
     reachDirX[u] = ddx / dLen;
     reachDirZ[u] = ddz / dLen;
-
-    const uSurf = Math.max(0.2, riverRefSurf[u]);
-    const recIsOcean = rawElev[rec] <= 0;
-    const recSurf = recIsOcean ? 0 : Math.max(0.2, riverRefSurf[rec]);
-    const stepDrop = Math.max(0, uSurf - recSurf);
-    const distM = dLen * cellSizeM;
-    const slope = stepDrop / distM;
-
-    const isHardCaprock = work.hardness[u] >= 0.52 && work.hardness[rec] < work.hardness[u] - 0.06;
-    const isSeaCliff = recIsOcean && uSurf >= minFallDropM;
-    const steepThresh = isHardCaprock ? minCascadeSlope * 0.72 : minCascadeSlope;
-
-    if (isSeaCliff || slope >= steepThresh) {
-      const totalDrop = cascadeAccumDrop[u] + stepDrop;
-      reachDropM[u] = totalDrop;
-      if (!recIsOcean) {
-        if (totalDrop > cascadeAccumDrop[rec]) cascadeAccumDrop[rec] = totalDrop;
-      } else if (totalDrop >= minFallDropM) {
-        const qM3s = work.flowAccum[u] / 31.5576;
-        const wM = clamp(7.2 * Math.pow(qM3s, 0.45), 3.0, 240);
-        plungePools.push({ r: rr, c: rc, dropM: totalDrop, widthM: wM, baseSurf: 0 });
-      }
-    } else if (cascadeAccumDrop[u] >= minFallDropM) {
-      // Foot of a waterfall cascade -> record physical plunge pool location!
-      const qM3s = work.flowAccum[u] / 31.5576;
-      const wM = clamp(7.2 * Math.pow(qM3s, 0.45), 3.0, 240);
-      plungePools.push({
-        r: ur,
-        c: uc,
-        dropM: cascadeAccumDrop[u],
-        widthM: wM,
-        baseSurf: uSurf,
-      });
-    }
-  }
-
-  // Propagate total cascade drop back upstream across contiguous waterfall cells so lip & face report full height
-  for (let k = topoCount - 1; k >= 0; k--) {
-    const u = topoOrder[k];
-    if (reachDropM[u] <= 0) continue;
-    const rec = receiver[u];
-    if (rec >= 0 && reachDropM[rec] > reachDropM[u]) {
-      reachDropM[u] = reachDropM[rec];
-    }
   }
 
   for (let r = 0; r < N; r++) {
@@ -793,7 +743,6 @@ export function computeFieldHydrologyAndRapids(
       const refSurf = Math.max(0.2, riverRefSurf[idx]);
       isCenterline[idx] = 1;
 
-      // Local downstream water-surface energy slope for Manning open-channel velocity
       const rec = receiver[idx];
       let bedSlope = 0.002;
       if (rec >= 0) {
@@ -806,14 +755,14 @@ export function computeFieldHydrologyAndRapids(
 
       const dirX = reachDirX[idx];
       const dirZ = reachDirZ[idx];
-      const fallDrop = reachDropM[idx] >= minFallDropM ? reachDropM[idx] : 0;
-
       const rChan = Math.min(maxChanCells, Math.max(1, Math.ceil(halfWidthM / cellSizeM)));
       const rMin = Math.max(0, r - rChan);
       const rMax = Math.min(N - 1, r + rChan);
       const cMin = Math.max(0, c - rChan);
       const cMax = Math.min(N - 1, c + rChan);
-      const maxBankAboveSurf = Math.min(8.0, depthM * 1.3 + 2.5);
+      const maxBankAboveSurf = Math.min(6.0, depthM * 1.15 + 1.8);
+      // Do not project high bank/cliff centerline surfaces laterally out over much deeper existing channels!
+      const maxDropBelowSurf = Math.min(4.5, depthM * 1.1 + 1.2);
 
       for (let nr = rMin; nr <= rMax; nr++) {
         const nRowOff = nr * N;
@@ -824,18 +773,29 @@ export function computeFieldHydrologyAndRapids(
           const dx = (nc - c) * cellSizeM;
           const distM = Math.hypot(dx, dy);
           if (j === idx || distM <= halfWidthM) {
-            if (j !== idx && rawElev[j] > refSurf + maxBankAboveSurf) continue;
+            if (j !== idx) {
+              if (rawElev[j] > refSurf + maxBankAboveSurf) continue;
+              // Prevent perched side-channel cells from hovering above lower valley/river floors
+              if (rawElev[j] < refSurf - maxDropBelowSurf) continue;
+              // Never paint higher water over a lower inherited parent river surface
+              if (
+                work.inheritedIsLake[j] === 0 &&
+                work.inheritedWaterDepth[j] > 0.25 &&
+                refSurf > work.inheritedWaterSurf[j] + 0.65
+              ) {
+                continue;
+              }
+            }
             const u = halfWidthM > 0 ? Math.min(1, distM / halfWidthM) : 0;
             const localDepth = depthM * Math.max(0.22, 1 - 0.78 * u * u);
+            const w = Math.max(0.04, (1 - u * u) * (1 - u * u)) * (0.5 + depthM * 0.2);
+            surfSum[j] += refSurf * w;
+            surfW[j] += w;
+            slopeSum[j] += bedSlope * w;
+            dirXSum[j] += dirX * w;
+            dirZSum[j] += dirZ * w;
             if (localDepth > bestDepth[j]) {
               bestDepth[j] = localDepth;
-              bestSurf[j] = refSurf;
-              bestBedSlope[j] = bedSlope;
-              bestDirX[j] = dirX;
-              bestDirZ[j] = dirZ;
-            }
-            if (fallDrop > bestFallDrop[j]) {
-              bestFallDrop[j] = fallDrop;
             }
           }
         }
@@ -849,8 +809,7 @@ export function computeFieldHydrologyAndRapids(
   work.waterfallDropMeters.fill(0);
   work.rapidFoam.fill(0);
 
-  // Apply river channel carving (strictly >0m inland floor!), Manning velocity, and whitewater foam
-  // Natural gravel/cobble channel Manning roughness n = 0.065 (plains 0.4-2.5 m/s, steep rapids 3-10 m/s)
+  // Apply river channel carving & continuous water surface (strictly >0m inland floor!)
   const MANNING_N = 0.065;
   for (let i = 0; i < cellCount; i++) {
     const raw = rawElev[i];
@@ -867,18 +826,24 @@ export function computeFieldHydrologyAndRapids(
     }
 
     const dChan = bestDepth[i];
-    if (dChan > 0) {
+    if (dChan > 0 && surfW[i] > 0) {
+      const avgSurf = surfSum[i] / surfW[i];
       const hasInhRiver =
         work.inheritedIsLake[i] === 0 &&
         work.inheritedWaterDepth[i] > 0.25 &&
         work.inheritedWaterSurf[i] > raw + 0.05;
-      const surf = hasInhRiver ? Math.max(bestSurf[i], work.inheritedWaterSurf[i]) : bestSurf[i];
-      // Enforce strictly positive sea-level floor for inland rivers & protect lake spill rims (I2, Review Focus #2)
+      // Keep broad inherited parent rivers flush & continuous — never lift them into floating walls!
+      const rawSurf = hasInhRiver
+        ? work.inheritedWaterSurf[i] * 0.78 + Math.min(avgSurf, work.inheritedWaterSurf[i] + 0.25) * 0.22
+        : avgSurf;
+      const maxAllowedSurf = raw + Math.min(4.5, dChan * 1.15 + 0.6);
+      const surf = Math.min(rawSurf, maxAllowedSurf);
+
       const rimFloor = lakeRimMinElev[i] > 0 ? lakeRimMinElev[i] - 0.1 : 0;
       const minInlandBed = Math.max(raw > 0.3 ? 0.12 : 0.03, rimFloor);
       const targetBed = hasInhRiver
-        ? Math.max(minInlandBed, raw - Math.min(1.5, dChan * 0.25))
-        : Math.max(minInlandBed, surf - dChan, raw - Math.min(12, dChan * 1.4 + 4));
+        ? Math.max(minInlandBed, raw - Math.min(1.2, dChan * 0.22))
+        : Math.max(minInlandBed, surf - dChan, raw - Math.min(10, dChan * 1.3 + 3.5));
       const carve = raw - targetBed;
       if (carve > 0) {
         const sedRemove = Math.min(work.sedimentMeters[i], carve);
@@ -905,31 +870,29 @@ export function computeFieldHydrologyAndRapids(
       }
 
       if (depth > 0.05) {
-        // Manning open-channel velocity: v = (1/n) * R^(2/3) * S^(1/2)
-        const S = Math.max(0.001, bestBedSlope[i]);
-        const fallDrop = bestFallDrop[i];
-        const vManning = (1 / MANNING_N) * Math.pow(Math.min(6, depth), 2 / 3) * Math.sqrt(S);
-        const vFall = fallDrop > 0 ? Math.sqrt(2 * 9.81 * Math.min(30, fallDrop)) * 0.65 : 0;
-        const v = clamp(Math.max(vManning, vFall), 0.05, 16.0);
+        const S = Math.max(0.001, slopeSum[i] / surfW[i]);
+        const v = clamp((1 / MANNING_N) * Math.pow(Math.min(6, depth), 2 / 3) * Math.sqrt(S), 0.05, 12.0);
         work.flowVelocityMs[i] = v;
-        work.flowDirX[i] = bestDirX[i];
-        work.flowDirZ[i] = bestDirZ[i];
-        work.waterfallDropMeters[i] = fallDrop;
-        const fallFoam = fallDrop > 0 ? clamp(0.65 + fallDrop / 10, 0.65, 1.0) : 0;
-        const foam = clamp(Math.max(fallFoam, (v - 1.3) / 3.0 + Math.max(0, S - 0.05) * 3.5), 0, 1);
-        work.rapidFoam[i] = foam;
+        const dx = dirXSum[i] / surfW[i];
+        const dz = dirZSum[i] / surfW[i];
+        const dl = Math.hypot(dx, dz);
+        if (dl > 0.05) {
+          work.flowDirX[i] = dx / dl;
+          work.flowDirZ[i] = dz / dl;
+        }
+        work.rapidFoam[i] = clamp((v - 1.5) / 3.2 + Math.max(0, S - 0.07) * 3.0, 0, 0.9);
       }
     } else if (
       work.inheritedIsLake[i] === 0 &&
       work.inheritedWaterDepth[i] > 0.25 &&
       work.inheritedWaterSurf[i] > raw + 0.08
     ) {
-      // Preserve smooth inherited broad river water surface where D8 centerline didn't cover wide meanders
-      const surf = work.inheritedWaterSurf[i];
+      // Preserve smooth inherited broad river water surface without ballooning deeper than parent channel depth
+      const maxInhDepth = Math.min(12.0, work.inheritedWaterDepth[i] + 1.2);
+      const surf = Math.min(work.inheritedWaterSurf[i], raw + maxInhDepth);
       work.waterSurfaceMeters[i] = surf;
       work.waterDepthMeters[i] = Math.max(0, surf - raw);
-      work.flowVelocityMs[i] = 0.6;
-      // Estimate local downstream direction from steepest neighboring inherited water surface
+      work.flowVelocityMs[i] = 0.65;
       const rec = receiver[i];
       if (rec >= 0) {
         const ir = (i / N) | 0;
@@ -945,44 +908,185 @@ export function computeFieldHydrologyAndRapids(
     }
   }
 
-  // Scour physical plunge pools (滝壺) at waterfall bases with turbulent whitewater froth
+  // Smooth river waterSurfaceMeters across connected non-lake wet cells so open-channel surfaces
+  // flow smoothly without artificial vertical steps, while preserving REAL steep bedrock cliffs!
+  const tmpSurf = new Float32Array(cellCount);
+  const cliffBedStepM = Math.max(0.32, cellSizeM * 0.42);
+  const smoothPasses = work.spanKm < 0.3 ? 12 : 6;
+  for (let pass = 0; pass < smoothPasses; pass++) {
+    tmpSurf.set(work.waterSurfaceMeters);
+    for (let r = 1; r < N - 1; r++) {
+      const rowOff = r * N;
+      for (let c = 1; c < N - 1; c++) {
+        const idx = rowOff + c;
+        if (work.waterDepthMeters[idx] <= 0.05 || work.isLake[idx] === 1) continue;
+        const elevC = work.bedrockMeters[idx] + work.sedimentMeters[idx];
+        if (elevC <= 0) continue;
+
+        let sum = tmpSurf[idx] * 2;
+        let wSum = 2;
+        const n0 = idx - N, n1 = idx + N, n2 = idx - 1, n3 = idx + 1;
+        const tryNb = (nb: number) => {
+          if (work.waterDepthMeters[nb] <= 0.05 || work.isLake[nb] === 1) return;
+          const elevNb = work.bedrockMeters[nb] + work.sedimentMeters[nb];
+          if (elevNb <= 0) return;
+          // Only stop smoothing across an ACTUAL steep bedrock/terrain cliff (not artificial water jumps!)
+          if (Math.abs(elevNb - elevC) > cliffBedStepM) return;
+          sum += tmpSurf[nb];
+          wSum += 1;
+        };
+        tryNb(n0);
+        tryNb(n1);
+        tryNb(n2);
+        tryNb(n3);
+
+        const smoothed = Math.max(elevC + 0.06, sum / wSum);
+        work.waterSurfaceMeters[idx] = smoothed;
+        work.waterDepthMeters[idx] = smoothed - elevC;
+      }
+    }
+  }
+
+  // Detect TRUE physical waterfalls strictly on wet cells plunging down a REAL steep terrain cliff!
+  // Both terrain bed slope AND water surface slope must be steep (flat water tops NEVER trigger!).
+  const minCliffSlope = work.spanKm < 0.3 ? 0.42 : 0.38;
+  const minDropM = work.spanKm < 0.3 ? 0.85 : 1.6;
+  const stepFallM = new Float32Array(cellCount);
+  const downhillRec = new Int32Array(cellCount).fill(-1);
+
+  for (let r = 1; r < N - 1; r++) {
+    const rowOff = r * N;
+    for (let c = 1; c < N - 1; c++) {
+      const idx = rowOff + c;
+      if (work.waterDepthMeters[idx] <= 0.05 || work.isLake[idx] === 1) continue;
+      const eC = work.bedrockMeters[idx] + work.sedimentMeters[idx];
+      if (eC <= 0) continue;
+      const sC = work.waterSurfaceMeters[idx];
+
+      let bestNb = -1;
+      let bestSurfSlope = 0;
+      let bestBedSlopeNb = 0;
+      let bestDrop = 0;
+      let bestDx = 0;
+      let bestDz = 0;
+
+      for (let d = 0; d < 8; d++) {
+        const nb = (r + DR[d]) * N + (c + DC[d]);
+        const eNb = work.bedrockMeters[nb] + work.sedimentMeters[nb];
+        const nbOcean = eNb <= 0;
+        if (!nbOcean && work.waterDepthMeters[nb] <= 0.05) continue;
+        const sNb = nbOcean ? 0 : work.waterSurfaceMeters[nb];
+        const sDrop = sC - sNb;
+        if (sDrop <= 0) continue;
+        const distM = cellSizeM * DIST_MULT[d];
+        const sSlope = sDrop / distM;
+        const bSlope = (eC - Math.max(0, eNb)) / distM;
+        if (sSlope > bestSurfSlope) {
+          bestSurfSlope = sSlope;
+          bestBedSlopeNb = bSlope;
+          bestDrop = sDrop;
+          bestNb = nb;
+          bestDx = DC[d] / DIST_MULT[d];
+          bestDz = DR[d] / DIST_MULT[d];
+        }
+      }
+
+      if (bestNb >= 0) {
+        const isHardLip = work.hardness[idx] >= 0.52 && work.hardness[bestNb] < work.hardness[idx] - 0.06;
+        const reqSlope = isHardLip ? minCliffSlope * 0.78 : minCliffSlope;
+        const nbOcean = work.bedrockMeters[bestNb] + work.sedimentMeters[bestNb] <= 0;
+        const isSeaCliff = nbOcean && sC >= minDropM;
+        // Require BOTH water surface AND real terrain bed to drop steeply (never a flat water terrace!)
+        if (isSeaCliff || (bestSurfSlope >= reqSlope && bestBedSlopeNb >= reqSlope * 0.75)) {
+          stepFallM[idx] = bestDrop;
+          downhillRec[idx] = bestNb;
+          work.flowDirX[idx] = bestDx;
+          work.flowDirZ[idx] = bestDz;
+        }
+      }
+    }
+  }
+
+  // Accumulate contiguous vertical cascade drop along true waterfall faces (upstream -> downstream)
+  const cascadeDown = new Float32Array(cellCount);
+  const plungePools: Array<{ r: number; c: number; dropM: number; baseSurf: number }> = [];
+  for (let k = 0; k < topoCount; k++) {
+    const u = topoOrder[k];
+    const dStep = stepFallM[u];
+    if (dStep > 0) {
+      const total = cascadeDown[u] + dStep;
+      const nb = downhillRec[u];
+      if (nb >= 0) {
+        const nbOcean = work.bedrockMeters[nb] + work.sedimentMeters[nb] <= 0;
+        if (!nbOcean && stepFallM[nb] > 0) {
+          if (total > cascadeDown[nb]) cascadeDown[nb] = total;
+        } else if (total >= minDropM) {
+          const nr = (nb / N) | 0;
+          const nc = nb - nr * N;
+          plungePools.push({
+            r: nr,
+            c: nc,
+            dropM: total,
+            baseSurf: nbOcean ? 0 : work.waterSurfaceMeters[nb],
+          });
+        }
+      }
+      cascadeDown[u] = total;
+    }
+  }
+  // Propagate total cascade drop back up the contiguous steep cliff face only
+  for (let k = topoCount - 1; k >= 0; k--) {
+    const u = topoOrder[k];
+    if (stepFallM[u] <= 0) continue;
+    const nb = downhillRec[u];
+    if (nb >= 0 && stepFallM[nb] > 0 && cascadeDown[nb] > cascadeDown[u]) {
+      cascadeDown[u] = cascadeDown[nb];
+    }
+  }
+
+  for (let i = 0; i < cellCount; i++) {
+    if (stepFallM[i] > 0 && cascadeDown[i] >= minDropM) {
+      const drop = cascadeDown[i];
+      work.waterfallDropMeters[i] = drop;
+      const vFall = Math.sqrt(2 * 9.81 * Math.min(30, drop)) * 0.65;
+      if (vFall > work.flowVelocityMs[i]) work.flowVelocityMs[i] = clamp(vFall, 0.5, 16.0);
+      work.rapidFoam[i] = Math.max(work.rapidFoam[i], clamp(0.62 + drop / 12, 0.62, 1.0));
+    }
+  }
+
+  // Scour physical plunge pools (滝壺) strictly at true waterfall impact bases
+  const seenPool = new Uint8Array(cellCount);
   for (const pool of plungePools) {
+    const pIdx = pool.r * N + pool.c;
+    if (seenPool[pIdx] === 1) continue;
+    seenPool[pIdx] = 1;
+
     if (pool.baseSurf <= 0.1) {
-      // Sea-cliff waterfall splash zone on flat sea surface
-      const splashR = Math.max(1, Math.min(10, Math.ceil(clamp(pool.widthM * 0.5 + pool.dropM * 0.3, 2, 12) / cellSizeM)));
-      const r0 = Math.max(1, pool.r - splashR);
-      const r1 = Math.min(N - 2, pool.r + splashR);
-      const c0 = Math.max(1, pool.c - splashR);
-      const c1 = Math.min(N - 2, pool.c + splashR);
-      for (let rr = r0; rr <= r1; rr++) {
-        for (let cc = c0; cc <= c1; cc++) {
+      const splashR = Math.max(1, Math.min(8, Math.ceil(clamp(2.5 + pool.dropM * 0.3, 2, 10) / cellSizeM)));
+      for (let rr = Math.max(1, pool.r - splashR); rr <= Math.min(N - 2, pool.r + splashR); rr++) {
+        for (let cc = Math.max(1, pool.c - splashR); cc <= Math.min(N - 2, pool.c + splashR); cc++) {
           const j = rr * N + cc;
-          const distM = Math.hypot(cc - pool.c, rr - pool.r) * cellSizeM;
-          const t = 1 - distM / (splashR * cellSizeM + 1e-4);
+          const t = 1 - (Math.hypot(cc - pool.c, rr - pool.r) * cellSizeM) / (splashR * cellSizeM + 1e-4);
           if (t > 0 && work.waterDepthMeters[j] > 0.05) {
-            work.rapidFoam[j] = Math.max(work.rapidFoam[j], clamp(t * 0.95, 0, 1));
+            work.rapidFoam[j] = Math.max(work.rapidFoam[j], clamp(t * 0.9, 0, 0.95));
           }
         }
       }
       continue;
     }
 
-    const poolRadiusM = clamp(pool.widthM * 0.62 + pool.dropM * 0.35, 2.5, 16);
-    const poolDepthM = clamp(pool.dropM * 0.25, 0.55, 4.2);
-    const rCells = Math.max(1, Math.min(18, Math.ceil(poolRadiusM / cellSizeM)));
-    const r0 = Math.max(1, pool.r - rCells);
-    const r1 = Math.min(N - 2, pool.r + rCells);
-    const c0 = Math.max(1, pool.c - rCells);
-    const c1 = Math.min(N - 2, pool.c + rCells);
-    for (let rr = r0; rr <= r1; rr++) {
+    const poolRadiusM = clamp(2.2 + pool.dropM * 0.32, 2.2, 10);
+    const poolDepthM = clamp(pool.dropM * 0.24, 0.55, 3.6);
+    const rCells = Math.max(1, Math.min(14, Math.ceil(poolRadiusM / cellSizeM)));
+    for (let rr = Math.max(1, pool.r - rCells); rr <= Math.min(N - 2, pool.r + rCells); rr++) {
       const dy = (rr - pool.r) * cellSizeM;
-      for (let cc = c0; cc <= c1; cc++) {
+      for (let cc = Math.max(1, pool.c - rCells); cc <= Math.min(N - 2, pool.c + rCells); cc++) {
         const dx = (cc - pool.c) * cellSizeM;
         const distM = Math.hypot(dx, dy);
         if (distM > poolRadiusM) continue;
         const j = rr * N + cc;
         const curE = work.bedrockMeters[j] + work.sedimentMeters[j];
-        if (curE <= 0.15 || curE > pool.baseSurf + 2.5) continue;
+        if (curE <= 0.15 || curE > pool.baseSurf + 1.8) continue;
         const u = distM / poolRadiusM;
         const bowl = (1 - u * u) * poolDepthM;
         const targetBed = Math.max(0.15, pool.baseSurf - bowl);
@@ -996,57 +1100,8 @@ export function computeFieldHydrologyAndRapids(
         if (pool.baseSurf > newE + 0.05) {
           work.waterSurfaceMeters[j] = Math.max(work.waterSurfaceMeters[j], pool.baseSurf);
           work.waterDepthMeters[j] = Math.max(0, work.waterSurfaceMeters[j] - newE);
-          work.rapidFoam[j] = Math.max(work.rapidFoam[j], clamp((1 - u * 0.75) * 0.92, 0.2, 0.98));
+          work.rapidFoam[j] = Math.max(work.rapidFoam[j], clamp((1 - u * 0.75) * 0.85, 0.15, 0.92));
         }
-      }
-    }
-  }
-
-  // Smooth river waterSurfaceMeters across connected non-lake, non-waterfall wet cells to eliminate
-  // vertical step curtains while strictly preserving crisp waterfall drops & horizontal ocean/lakes!
-  const tmpSurf = new Float32Array(cellCount);
-  const maxSmoothStepM = Math.max(0.35, cellSizeM * 0.26);
-  const smoothPasses = work.spanKm < 0.3 ? 8 : 4;
-  for (let pass = 0; pass < smoothPasses; pass++) {
-    tmpSurf.set(work.waterSurfaceMeters);
-    for (let r = 1; r < N - 1; r++) {
-      const rowOff = r * N;
-      for (let c = 1; c < N - 1; c++) {
-        const idx = rowOff + c;
-        if (
-          work.waterDepthMeters[idx] <= 0.05 ||
-          work.isLake[idx] === 1 ||
-          work.waterfallDropMeters[idx] > 0
-        ) {
-          continue;
-        }
-        const elevC = work.bedrockMeters[idx] + work.sedimentMeters[idx];
-        if (elevC <= 0) continue;
-
-        const sC = tmpSurf[idx];
-        let sum = sC * 2;
-        let wSum = 2;
-        const n0 = idx - N, n1 = idx + N, n2 = idx - 1, n3 = idx + 1;
-        const tryNb = (nb: number) => {
-          if (
-            work.waterDepthMeters[nb] > 0.05 &&
-            work.isLake[nb] === 0 &&
-            work.waterfallDropMeters[nb] === 0 &&
-            work.bedrockMeters[nb] + work.sedimentMeters[nb] > 0 &&
-            Math.abs(tmpSurf[nb] - sC) <= maxSmoothStepM
-          ) {
-            sum += tmpSurf[nb];
-            wSum += 1;
-          }
-        };
-        tryNb(n0);
-        tryNb(n1);
-        tryNb(n2);
-        tryNb(n3);
-
-        const smoothed = Math.max(elevC + 0.08, sum / wSum);
-        work.waterSurfaceMeters[idx] = smoothed;
-        work.waterDepthMeters[idx] = smoothed - elevC;
       }
     }
   }

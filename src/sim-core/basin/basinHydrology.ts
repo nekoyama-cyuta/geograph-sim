@@ -411,9 +411,10 @@ export function applyRealWidthRiverChannels(
   }
 
   const bestDepth = new Float32Array(cellCount);
-  const bestSurf = new Float32Array(cellCount);
-  const bestDirX = new Float32Array(cellCount);
-  const bestDirZ = new Float32Array(cellCount);
+  const surfSum = new Float32Array(cellCount);
+  const surfW = new Float32Array(cellCount);
+  const dirXSum = new Float32Array(cellCount);
+  const dirZSum = new Float32Array(cellCount);
   const bestFallDrop = new Float32Array(cellCount);
   const isCenterline = new Uint8Array(cellCount);
   const fpWeight = new Float32Array(cellCount);
@@ -488,17 +489,19 @@ export function applyRealWidthRiverChannels(
           const distM = Math.hypot(dx, dy);
 
           if (j === idx || (rChan > 0 && distM <= halfWidthM)) {
-            if (j !== idx && rawElev[j] > refSurf + maxBankAboveSurf) continue;
+            if (j !== idx && (rawElev[j] > refSurf + maxBankAboveSurf || rawElev[j] < refSurf - maxBankAboveSurf)) continue;
             const u = halfWidthM > 0 ? Math.min(1, distM / halfWidthM) : 0;
-            // Smooth parabolic U-shaped channel cross-section
+            // Smooth parabolic U-shaped channel cross-section with distance-weighted continuous water surface
             const localDepth = depthM * Math.max(0.24, 1 - 0.78 * u * u);
+            const w = Math.max(0.05, (1 - u * u) * (1 - u * u)) * (0.5 + depthM * 0.2);
+            surfSum[j] += refSurf * w;
+            surfW[j] += w;
+            dirXSum[j] += dirX * w;
+            dirZSum[j] += dirZ * w;
             if (localDepth > bestDepth[j]) {
               bestDepth[j] = localDepth;
-              bestSurf[j] = refSurf;
-              bestDirX[j] = dirX;
-              bestDirZ[j] = dirZ;
             }
-            if (fallDropM > bestFallDrop[j]) {
+            if (fallDropM > 0 && distM <= Math.max(cellSizeM, halfWidthM * 0.65) && fallDropM > bestFallDrop[j]) {
               bestFallDrop[j] = fallDropM;
             }
           } else if (rFP > 0 && distM <= fpRadiusM) {
@@ -531,8 +534,13 @@ export function applyRealWidthRiverChannels(
     }
 
     const dChan = bestDepth[i];
-    if (dChan > 0) {
-      const surf = bestSurf[i];
+    if (dChan > 0 && surfW[i] > 0) {
+      const surf = Math.min(surfSum[i] / surfW[i], raw + Math.min(18, dChan * 1.2 + 2.5));
+      const dx = dirXSum[i] / surfW[i];
+      const dz = dirZSum[i] / surfW[i];
+      const dLen = Math.hypot(dx, dz);
+      const ndx = dLen > 0.05 ? dx / dLen : 0;
+      const ndz = dLen > 0.05 ? dz / dLen : 0;
       // Critical #1 fix: enforce strictly positive sea-level floor for inland riverbeds so they are
       // never misclassified as Ocean (elev <= 0) or create fake inland CoastalBeaches.
       const minInlandBed = raw > 0.5 ? 0.15 : 0.03;
@@ -555,14 +563,14 @@ export function applyRealWidthRiverChannels(
         const finalSurf = Math.max(finalElev + Math.min(dChan, 0.45), surf);
         work.waterSurfaceMeters[i] = finalSurf;
         work.waterDepthMeters[i] = Math.max(0, finalSurf - finalElev);
-        work.flowDirX[i] = bestDirX[i];
-        work.flowDirZ[i] = bestDirZ[i];
+        work.flowDirX[i] = ndx;
+        work.flowDirZ[i] = ndz;
         work.waterfallDropMeters[i] = bestFallDrop[i];
       } else if (surf > finalElev + 0.05) {
         work.waterSurfaceMeters[i] = surf;
         work.waterDepthMeters[i] = surf - finalElev;
-        work.flowDirX[i] = bestDirX[i];
-        work.flowDirZ[i] = bestDirZ[i];
+        work.flowDirX[i] = ndx;
+        work.flowDirZ[i] = ndz;
         work.waterfallDropMeters[i] = bestFallDrop[i];
       } else {
         work.waterSurfaceMeters[i] = finalElev;

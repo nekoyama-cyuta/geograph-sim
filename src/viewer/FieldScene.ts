@@ -899,14 +899,15 @@ export class FieldScene {
         const touchesOcean = o00 || o10 || o01 || o11;
         const seaCliffFall = touchesOcean && !anyLake && avgS >= 1.2;
         const internalDrop = maxS - minS;
+        const steepFace = internalDrop > cellSizeM * 0.28;
         const fall01 = anyLake
           ? 0
           : seaCliffFall
             ? Math.min(1, avgS / 6.0)
-            : maxDrop > 0
+            : maxDrop > 0 && steepFace
               ? Math.min(1, 0.55 + maxDrop / 8.0)
-              : internalDrop > cellSizeM * 0.34
-                ? Math.min(1, internalDrop / (cellSizeM * 0.85))
+              : internalDrop > cellSizeM * 0.48
+                ? Math.min(1, internalDrop / (cellSizeM * 1.0))
                 : 0;
 
         // Anti-overhang corner elevation: never cantilever water roofs over lower dry land!
@@ -975,27 +976,46 @@ export class FieldScene {
       return ((seedHash >>> 0) % 10000) / 10000;
     };
 
+    // Spawn delicate rising mist ONLY at waterfall plunge impact bases (where falling water hits flatter pool)
     const stride = state.spanKm < 0.3 ? 3 : 2;
+    const minMistDrop = state.spanKm < 0.3 ? 0.85 : 1.6;
     for (let r = 1; r < H - 1 && mistPhase.length < maxParticles; r += stride) {
       const rowOff = r * W;
       for (let c = 1; c < W - 1 && mistPhase.length < maxParticles; c += stride) {
         const idx = rowOff + c;
         const drop = state.waterfallDropMeters[idx] ?? 0;
-        if (drop < (state.spanKm < 0.3 ? 0.5 : 1.3)) continue;
-        const wx = (c / (W - 1)) * WORLD_SPAN - half;
-        const wz = (r / (H - 1)) * WORLD_SPAN - half;
-        const wy = state.waterSurfaceMeters[idx] * scale;
-        const countHere = Math.min(4, 1 + Math.floor(drop / 2.5));
+        if (drop < minMistDrop) continue;
+        // Require at least one lower non-waterfall pool/sea neighbor so mist rises from the splash base, not top!
+        const sHere = state.waterSurfaceMeters[idx];
+        let baseIdx = -1;
+        let lowestPoolS = sHere - 0.15;
+        const nbs = [idx - W, idx + W, idx - 1, idx + 1];
+        for (let k = 0; k < 4; k++) {
+          const nb = nbs[k];
+          if ((state.waterfallDropMeters[nb] ?? 0) > 0) continue;
+          const nbS = elevOf(nb) <= 0 ? 0 : state.waterSurfaceMeters[nb];
+          if (nbS < lowestPoolS && (elevOf(nb) <= 0 || state.waterDepthMeters[nb] > 0.05)) {
+            lowestPoolS = nbS;
+            baseIdx = nb;
+          }
+        }
+        if (baseIdx < 0) continue;
+        const br = (baseIdx / W) | 0;
+        const bc = baseIdx - br * W;
+        const wx = (bc / (W - 1)) * WORLD_SPAN - half;
+        const wz = (br / (H - 1)) * WORLD_SPAN - half;
+        const wy = lowestPoolS * scale;
+        const countHere = Math.min(3, 1 + Math.floor(drop / 3.5));
         for (let k = 0; k < countHere && mistPhase.length < maxParticles; k++) {
-          const jitter = (cellSizeM * 0.8) * (WORLD_SPAN / (state.spanKm * 1000));
+          const jitter = (cellSizeM * 1.1) * (WORLD_SPAN / (state.spanKm * 1000));
           mistPos.push(
             wx + (nextRand() - 0.5) * jitter,
-            wy + nextRand() * 0.004,
+            wy + nextRand() * 0.002,
             wz + (nextRand() - 0.5) * jitter,
           );
           mistPhase.push(nextRand());
-          mistSize.push(state.spanKm < 0.3 ? 14 + nextRand() * 14 : 8 + nextRand() * 10);
-          mistRise.push(Math.min(0.06, Math.max(0.008, drop * 0.55 * scale)));
+          mistSize.push(state.spanKm < 0.3 ? 8 + nextRand() * 8 : 5 + nextRand() * 6);
+          mistRise.push(Math.min(0.032, Math.max(0.005, drop * 0.32 * scale)));
         }
       }
     }

@@ -184,9 +184,9 @@ export function createWaterfallMistMaterial(uTime: { value: number }): THREE.Sha
         p.z += cos(life * 4.3 + aPhase * 9.0) * aRise * 0.28;
         vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mvPos;
-        gl_PointSize = clamp(aSize * (1.0 + life * 1.4) / max(0.08, -mvPos.z), 2.5, 42.0);
-        // Smooth fade-in then fade-out mist cloud
-        vAlpha = sin(life * 3.14159265) * 0.52;
+        gl_PointSize = clamp(aSize * (0.9 + life * 1.1) / max(0.08, -mvPos.z), 2.0, 22.0);
+        // Delicate wispy spray mist (never opaque white clouds!)
+        vAlpha = sin(life * 3.14159265) * 0.24;
       }
     `,
     fragmentShader: `
