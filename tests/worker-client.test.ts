@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { createEmptyPlanetState } from '../src/sim-core/worldview/types';
 import { createEmptyRegionState, type RegionRequest } from '../src/sim-core/region/types';
+import { createEmptyBasinState, type BasinRequest } from '../src/sim-core/basin/types';
 import { createSimWorkerClient } from '../src/worker/workerClient';
 import type { WorkerRequestMessage, WorkerResponseMessage } from '../src/worker/sim.worker';
 
@@ -150,6 +151,55 @@ describe('SimWorkerClient race and cancellation safety (Review Focus #2)', () =>
     w2.emitMessage({ type: 'complete', requestId: 3, state: createEmptyPlanetState(32), elapsedMs: 15 });
     const res3 = await p3;
     expect(res3.state.cellCount).toBe(32);
+    client.dispose();
+  });
+
+  it('supports runBasin with requestId gating and cancels stale basin jobs cleanly', async () => {
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    const client = createSimWorkerClient();
+    const regReq: RegionRequest = {
+      centerCellIndex: 0,
+      centerLat: 0.3,
+      centerLon: 0.4,
+      spanKm: 512,
+      resolution: 64,
+      haloCells: 8,
+      seed: 'b-1',
+    };
+    const region = createEmptyRegionState(regReq);
+    const basinReq: BasinRequest = {
+      centerCol: 32,
+      centerRow: 32,
+      spanKm: 32,
+      resolution: 512,
+      haloCells: 64,
+      seed: 'b-1',
+    };
+
+    const p1 = client.runBasin({
+      region,
+      worldviewId: 'standard-fantasy',
+      basinRequest: basinReq,
+    });
+    const w1 = MockWorker.instances[0];
+    const p2 = client.runBasin({
+      region,
+      worldviewId: 'standard-fantasy',
+      basinRequest: { ...basinReq, resolution: 1024 },
+    });
+    const w2 = MockWorker.instances[1];
+    expect(w1.terminated).toBe(true);
+    await expect(p1).rejects.toThrow(/cancelled/i);
+
+    const staleBasin = createEmptyBasinState(basinReq, 0.3, 0.4);
+    w2.emitMessage({ type: 'basinComplete', requestId: 1, state: staleBasin, elapsedMs: 50 });
+
+    const goodBasin = createEmptyBasinState({ ...basinReq, resolution: 1024 }, 0.3, 0.4);
+    w2.emitMessage({ type: 'basinComplete', requestId: 2, state: goodBasin, elapsedMs: 321 });
+
+    const res = await p2;
+    expect(res.state.width).toBe(1024);
+    expect(res.elapsedMs).toBe(321);
     client.dispose();
   });
 });

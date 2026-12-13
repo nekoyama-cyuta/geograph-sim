@@ -245,3 +245,48 @@ html, body, #app {
   padding: 6px 8px;
   font-size: 11px;
 }
+
+.ts-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #0d1424;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px;
+}
+
+.ts-crumb-btn {
+  flex: 1;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 5px;
+  padding: 5px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ts-crumb-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.ts-crumb-btn.active {
+  background: rgba(59, 130, 246, 0.24);
+  border-color: rgba(59, 130, 246, 0.55);
+  color: #e0f2fe;
+}
+
+.ts-crumb-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.ts-crumb-sep {
+  color: #475569;
+  font-size: 11px;
+  user-select: none;
+}
