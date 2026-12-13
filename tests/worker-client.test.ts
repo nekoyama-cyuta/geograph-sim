@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { createEmptyPlanetState } from '../src/sim-core/worldview/types';
 import { createEmptyRegionState, type RegionRequest } from '../src/sim-core/region/types';
 import { createEmptyBasinState, type BasinRequest } from '../src/sim-core/basin/types';
+import { createEmptyFieldState, type FieldRequest } from '../src/sim-core/field/types';
 import { createSimWorkerClient } from '../src/worker/workerClient';
 import type { WorkerRequestMessage, WorkerResponseMessage } from '../src/worker/sim.worker';
 
@@ -200,6 +201,40 @@ describe('SimWorkerClient race and cancellation safety (Review Focus #2)', () =>
     const res = await p2;
     expect(res.state.width).toBe(1024);
     expect(res.elapsedMs).toBe(321);
+    client.dispose();
+  });
+
+  it('supports runField with requestId gating and cancels stale field jobs cleanly', async () => {
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    const client = createSimWorkerClient();
+    const basinReq: BasinRequest = {
+      centerCol: 32, centerRow: 32, spanKm: 32, resolution: 64, haloCells: 8, seed: 'f-1',
+    };
+    const basin = createEmptyBasinState(basinReq, 0.3, 0.4);
+    const fieldReq: FieldRequest = {
+      centerCol: 32, centerRow: 32, spanKm: 1.0, resolution: 512, haloCells: 64, seed: 'f-1',
+    };
+
+    const p1 = client.runField({
+      basin,
+      worldviewId: 'standard-fantasy',
+      fieldRequest: fieldReq,
+    });
+    const w1 = MockWorker.instances[0];
+    const p2 = client.runField({
+      basin,
+      worldviewId: 'standard-fantasy',
+      fieldRequest: { ...fieldReq, resolution: 1024 },
+    });
+    const w2 = MockWorker.instances[1];
+    expect(w1.terminated).toBe(true);
+    await expect(p1).rejects.toThrow(/cancelled/i);
+
+    const goodField = createEmptyFieldState({ ...fieldReq, resolution: 1024 }, 0.3, 0.4);
+    w2.emitMessage({ type: 'fieldComplete', requestId: 2, state: goodField, elapsedMs: 222 });
+    const res = await p2;
+    expect(res.state.width).toBe(1024);
+    expect(res.elapsedMs).toBe(222);
     client.dispose();
   });
 });

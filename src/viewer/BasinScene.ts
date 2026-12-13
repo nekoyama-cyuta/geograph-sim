@@ -17,6 +17,8 @@ export class BasinScene {
   private terrainMesh: THREE.Mesh | null = null;
   private skirtMesh: THREE.Mesh | null = null;
   private waterMesh: THREE.Mesh | null = null;
+  private footprintLine: THREE.LineLoop | null = null;
+  private footprintSpec: { centerCol: number; centerRow: number; spanKm: number } | null = null;
 
   private currentState: BasinGridState | null = null;
   private exaggeration = 1.5; // L2 default 1.5x (slider 1.0x..5.0x)
@@ -95,6 +97,7 @@ export class BasinScene {
 
   clear(): void {
     this.currentState = null;
+    this.clearSelectionFootprint();
     if (this.terrainMesh) {
       this.scene.remove(this.terrainMesh);
       this.terrainMesh.geometry.dispose();
@@ -134,7 +137,79 @@ export class BasinScene {
       this.updateDisplacement();
       this.rebuildSkirt();
       this.rebuildWaterSurface();
+      if (this.footprintSpec) {
+        this.setSelectionFootprint(
+          this.footprintSpec.centerCol,
+          this.footprintSpec.centerRow,
+          this.footprintSpec.spanKm,
+        );
+      }
     }
+  }
+
+  clearSelectionFootprint(): void {
+    this.footprintSpec = null;
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+  }
+
+  setSelectionFootprint(centerCol: number, centerRow: number, spanKm: number): void {
+    this.footprintSpec = { centerCol, centerRow, spanKm };
+    if (this.footprintLine) {
+      this.scene.remove(this.footprintLine);
+      this.footprintLine.geometry.dispose();
+      (this.footprintLine.material as THREE.Material).dispose();
+      this.footprintLine = null;
+    }
+    if (!this.currentState) return;
+
+    const state = this.currentState;
+    const W = state.width;
+    const H = state.height;
+    const scale = this.getHeightScale();
+    const halfWorld = WORLD_SPAN * 0.5;
+    const halfSpanCells = (spanKm * 0.5) / Math.max(0.005, state.cellSizeKm);
+
+    const cMin = Math.max(0, centerCol - halfSpanCells);
+    const cMax = Math.min(W - 1, centerCol + halfSpanCells);
+    const rMin = Math.max(0, centerRow - halfSpanCells);
+    const rMax = Math.min(H - 1, centerRow + halfSpanCells);
+
+    const samplePoint = (cf: number, rf: number): THREE.Vector3 => {
+      const c = Math.max(0, Math.min(W - 1, Math.round(cf)));
+      const r = Math.max(0, Math.min(H - 1, Math.round(rf)));
+      const idx = r * W + c;
+      const elev = Math.max(
+        state.bedrockMeters[idx] + state.sedimentMeters[idx],
+        state.waterSurfaceMeters[idx],
+      );
+      const x = (cf / (W - 1)) * WORLD_SPAN - halfWorld;
+      const z = (rf / (H - 1)) * WORLD_SPAN - halfWorld;
+      const y = elev * scale + 0.004;
+      return new THREE.Vector3(x, y, z);
+    };
+
+    const segs = 16;
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMin + ((cMax - cMin) * i) / segs, rMin));
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMax, rMin + ((rMax - rMin) * i) / segs));
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMax - ((cMax - cMin) * i) / segs, rMax));
+    for (let i = 0; i < segs; i++) pts.push(samplePoint(cMin, rMax - ((rMax - rMin) * i) / segs));
+
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({
+      color: '#38f2ff',
+      transparent: true,
+      opacity: 0.96,
+      depthTest: true,
+    });
+    this.footprintLine = new THREE.LineLoop(geo, mat);
+    this.footprintLine.renderOrder = 4;
+    this.scene.add(this.footprintLine);
   }
 
   setCameraPreset(preset: BasinCameraPreset): void {

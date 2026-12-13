@@ -4,6 +4,12 @@ import {
   type BasinGridState,
   type BasinRequest,
 } from '../sim-core/basin/types';
+import { runFieldPipeline } from '../sim-core/field/fieldPipeline';
+import {
+  collectFieldTransferableBuffers,
+  type FieldGridState,
+  type FieldRequest,
+} from '../sim-core/field/types';
 import { getGeodesicGrid } from '../sim-core/math/geodesicGrid';
 import {
   collectTransferableBuffers,
@@ -56,6 +62,16 @@ export interface WorkerRunBasinRequest {
   readonly basinRequest: BasinRequest;
 }
 
+export interface WorkerRunFieldRequest {
+  readonly type: 'runField';
+  readonly requestId: number;
+  readonly basin: BasinGridState;
+  readonly worldviewId: string;
+  readonly physicsOverrides?: Partial<PlanetPhysicsConfig>;
+  readonly erosionOverrides?: Partial<ErosionConfig>;
+  readonly fieldRequest: FieldRequest;
+}
+
 export interface WorkerCancelRequest {
   readonly type: 'cancel';
   readonly requestId: number;
@@ -65,6 +81,7 @@ export type WorkerRequestMessage =
   | WorkerRunRequest
   | WorkerRunRegionRequest
   | WorkerRunBasinRequest
+  | WorkerRunFieldRequest
   | WorkerCancelRequest;
 
 export interface WorkerProgressMessage {
@@ -94,6 +111,13 @@ export interface WorkerBasinCompleteMessage {
   readonly elapsedMs: number;
 }
 
+export interface WorkerFieldCompleteMessage {
+  readonly type: 'fieldComplete';
+  readonly requestId: number;
+  readonly state: FieldGridState;
+  readonly elapsedMs: number;
+}
+
 export interface WorkerErrorMessage {
   readonly type: 'error';
   readonly requestId: number;
@@ -110,6 +134,7 @@ export type WorkerResponseMessage =
   | WorkerCompleteMessage
   | WorkerRegionCompleteMessage
   | WorkerBasinCompleteMessage
+  | WorkerFieldCompleteMessage
   | WorkerErrorMessage
   | WorkerCancelledMessage;
 
@@ -249,6 +274,45 @@ self.onmessage = (event: MessageEvent<WorkerRequestMessage>): void => {
         elapsedMs,
       };
       const transferables = collectBasinTransferableBuffers(state);
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
+      return;
+    }
+
+    if (msg.type === 'runField') {
+      const profile = resolveProfile(msg.worldviewId, msg.physicsOverrides, msg.erosionOverrides);
+      const state = runFieldPipeline(
+        msg.basin,
+        profile,
+        msg.fieldRequest,
+        profile.planetPhysics.radiusKm,
+        {
+          isCancelled: () => activeRequestId !== reqId,
+          onProgress: (p) => {
+            if (activeRequestId !== reqId) return;
+            const progressMsg: WorkerProgressMessage = {
+              type: 'progress',
+              requestId: reqId,
+              progress: {
+                stageId: p.stageId,
+                layer: 'biome_surface',
+                index: 0,
+                total: 6,
+                progress01: p.progress01,
+              },
+            };
+            self.postMessage(progressMsg);
+          },
+        },
+      );
+
+      const elapsedMs = performance.now() - start;
+      const completeMsg: WorkerFieldCompleteMessage = {
+        type: 'fieldComplete',
+        requestId: reqId,
+        state,
+        elapsedMs,
+      };
+      const transferables = collectFieldTransferableBuffers(state);
       (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
     }
   } catch (err) {

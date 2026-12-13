@@ -1,4 +1,5 @@
 import type { BasinGridState, BasinRequest } from '../sim-core/basin/types';
+import type { FieldGridState, FieldRequest } from '../sim-core/field/types';
 import type { PipelineProgress } from '../sim-core/pipeline/planetPipeline';
 import type { RegionGridState, RegionRequest } from '../sim-core/region/types';
 import type {
@@ -10,6 +11,7 @@ import type {
 import type {
   WorkerResponseMessage,
   WorkerRunBasinRequest,
+  WorkerRunFieldRequest,
   WorkerRunRegionRequest,
   WorkerRunRequest,
 } from './sim.worker';
@@ -26,6 +28,11 @@ export interface WorkerRegionResult {
 
 export interface WorkerBasinResult {
   readonly state: BasinGridState;
+  readonly elapsedMs: number;
+}
+
+export interface WorkerFieldResult {
+  readonly state: FieldGridState;
   readonly elapsedMs: number;
 }
 
@@ -51,6 +58,13 @@ export interface SimWorkerClient {
     erosionOverrides?: Partial<ErosionConfig>;
     basinRequest: BasinRequest;
   }): Promise<WorkerBasinResult>;
+  runField(args: {
+    basin: BasinGridState;
+    worldviewId: string;
+    physicsOverrides?: Partial<PlanetPhysicsConfig>;
+    erosionOverrides?: Partial<ErosionConfig>;
+    fieldRequest: FieldRequest;
+  }): Promise<WorkerFieldResult>;
   cancel(): void;
   onProgress(cb: (progress: PipelineProgress) => void): () => void;
   dispose(): void;
@@ -85,6 +99,11 @@ export function createSimWorkerClient(): SimWorkerClient {
         pendingReject = null;
         resolve?.({ state: msg.state, elapsedMs: msg.elapsedMs });
       } else if (msg.type === 'basinComplete') {
+        const resolve = pendingResolve;
+        pendingResolve = null;
+        pendingReject = null;
+        resolve?.({ state: msg.state, elapsedMs: msg.elapsedMs });
+      } else if (msg.type === 'fieldComplete') {
         const resolve = pendingResolve;
         pendingResolve = null;
         pendingReject = null;
@@ -215,6 +234,32 @@ export function createSimWorkerClient(): SimWorkerClient {
           physicsOverrides: args.physicsOverrides,
           erosionOverrides: args.erosionOverrides,
           basinRequest: args.basinRequest,
+        };
+        worker!.postMessage(req);
+      });
+    },
+
+    runField(args) {
+      if (pendingReject) {
+        resetWorker();
+      }
+      if (!worker) {
+        worker = spawnWorker();
+      }
+      const reqId = nextRequestId++;
+      currentRequestId = reqId;
+
+      return new Promise<WorkerFieldResult>((resolve, reject) => {
+        pendingResolve = resolve as (res: unknown) => void;
+        pendingReject = reject;
+        const req: WorkerRunFieldRequest = {
+          type: 'runField',
+          requestId: reqId,
+          basin: args.basin,
+          worldviewId: args.worldviewId,
+          physicsOverrides: args.physicsOverrides,
+          erosionOverrides: args.erosionOverrides,
+          fieldRequest: args.fieldRequest,
         };
         worker!.postMessage(req);
       });
