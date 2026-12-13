@@ -5,6 +5,12 @@ import {
   runPlanetPipeline,
   type PipelineProgress,
 } from '../sim-core/pipeline/planetPipeline';
+import { runRegionPipeline } from '../sim-core/region/regionPipeline';
+import {
+  collectRegionTransferableBuffers,
+  type RegionGridState,
+  type RegionRequest,
+} from '../sim-core/region/types';
 import { standardFantasyProfile } from '../sim-core/worldview/standardFantasy';
 import type {
   ErosionConfig,
@@ -23,12 +29,26 @@ export interface WorkerRunRequest {
   readonly erosionOverrides?: Partial<ErosionConfig>;
 }
 
+export interface WorkerRunRegionRequest {
+  readonly type: 'runRegion';
+  readonly requestId: number;
+  readonly planet: PlanetGridState;
+  readonly planetSubdivisionLevel: number;
+  readonly worldviewId: string;
+  readonly physicsOverrides?: Partial<PlanetPhysicsConfig>;
+  readonly erosionOverrides?: Partial<ErosionConfig>;
+  readonly regionRequest: RegionRequest;
+}
+
 export interface WorkerCancelRequest {
   readonly type: 'cancel';
   readonly requestId: number;
 }
 
-export type WorkerRequestMessage = WorkerRunRequest | WorkerCancelRequest;
+export type WorkerRequestMessage =
+  | WorkerRunRequest
+  | WorkerRunRegionRequest
+  | WorkerCancelRequest;
 
 export interface WorkerProgressMessage {
   readonly type: 'progress';
@@ -40,6 +60,13 @@ export interface WorkerCompleteMessage {
   readonly type: 'complete';
   readonly requestId: number;
   readonly state: PlanetGridState;
+  readonly elapsedMs: number;
+}
+
+export interface WorkerRegionCompleteMessage {
+  readonly type: 'regionComplete';
+  readonly requestId: number;
+  readonly state: RegionGridState;
   readonly elapsedMs: number;
 }
 
@@ -57,12 +84,32 @@ export interface WorkerCancelledMessage {
 export type WorkerResponseMessage =
   | WorkerProgressMessage
   | WorkerCompleteMessage
+  | WorkerRegionCompleteMessage
   | WorkerErrorMessage
   | WorkerCancelledMessage;
 
 const WORLDVIEW_REGISTRY: Record<string, WorldviewProfile> = {
   [standardFantasyProfile.id]: standardFantasyProfile,
 };
+
+function resolveProfile(
+  worldviewId: string,
+  physicsOverrides?: Partial<PlanetPhysicsConfig>,
+  erosionOverrides?: Partial<ErosionConfig>,
+): WorldviewProfile {
+  const baseProfile = WORLDVIEW_REGISTRY[worldviewId] ?? standardFantasyProfile;
+  return {
+    ...baseProfile,
+    planetPhysics: {
+      ...baseProfile.planetPhysics,
+      ...(physicsOverrides ?? {}),
+    },
+    erosion: {
+      ...baseProfile.erosion,
+      ...(erosionOverrides ?? {}),
+    },
+  };
+}
 
 let activeRequestId = 0;
 
@@ -80,42 +127,66 @@ self.onmessage = (event: MessageEvent<WorkerRequestMessage>): void => {
   const start = performance.now();
 
   try {
-    const baseProfile = WORLDVIEW_REGISTRY[msg.worldviewId] ?? standardFantasyProfile;
-    const profile: WorldviewProfile = {
-      ...baseProfile,
-      planetPhysics: {
-        ...baseProfile.planetPhysics,
-        ...(msg.physicsOverrides ?? {}),
-      },
-      erosion: {
-        ...baseProfile.erosion,
-        ...(msg.erosionOverrides ?? {}),
-      },
-    };
+    if (msg.type === 'run') {
+      const profile = resolveProfile(msg.worldviewId, msg.physicsOverrides, msg.erosionOverrides);
+      const grid = getGeodesicGrid(msg.params.subdivisionLevel, profile.planetPhysics.radiusKm);
+      const state = runPlanetPipeline(grid, profile, msg.params, {
+        isCancelled: () => activeRequestId !== reqId,
+        onProgress: (progress) => {
+          if (activeRequestId !== reqId) return;
+          const progressMsg: WorkerProgressMessage = {
+            type: 'progress',
+            requestId: reqId,
+            progress,
+          };
+          self.postMessage(progressMsg);
+        },
+      });
 
-    const grid = getGeodesicGrid(msg.params.subdivisionLevel, profile.planetPhysics.radiusKm);
-    const state = runPlanetPipeline(grid, profile, msg.params, {
-      isCancelled: () => activeRequestId !== reqId,
-      onProgress: (progress) => {
-        if (activeRequestId !== reqId) return;
-        const progressMsg: WorkerProgressMessage = {
-          type: 'progress',
-          requestId: reqId,
-          progress,
-        };
-        self.postMessage(progressMsg);
-      },
-    });
+      const elapsedMs = performance.now() - start;
+      const completeMsg: WorkerCompleteMessage = {
+        type: 'complete',
+        requestId: reqId,
+        state,
+        elapsedMs,
+      };
+      const transferables = collectTransferableBuffers(state);
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
+      return;
+    }
 
-    const elapsedMs = performance.now() - start;
-    const completeMsg: WorkerCompleteMessage = {
-      type: 'complete',
-      requestId: reqId,
-      state,
-      elapsedMs,
-    };
-    const transferables = collectTransferableBuffers(state);
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
+    if (msg.type === 'runRegion') {
+      const profile = resolveProfile(msg.worldviewId, msg.physicsOverrides, msg.erosionOverrides);
+      const grid = getGeodesicGrid(msg.planetSubdivisionLevel, profile.planetPhysics.radiusKm);
+      const state = runRegionPipeline(grid, msg.planet, profile, msg.regionRequest, {
+        isCancelled: () => activeRequestId !== reqId,
+        onProgress: (p) => {
+          if (activeRequestId !== reqId) return;
+          const progressMsg: WorkerProgressMessage = {
+            type: 'progress',
+            requestId: reqId,
+            progress: {
+              stageId: p.stageId,
+              layer: 'climate_hydrology',
+              index: 0,
+              total: 5,
+              progress01: p.progress01,
+            },
+          };
+          self.postMessage(progressMsg);
+        },
+      });
+
+      const elapsedMs = performance.now() - start;
+      const completeMsg: WorkerRegionCompleteMessage = {
+        type: 'regionComplete',
+        requestId: reqId,
+        state,
+        elapsedMs,
+      };
+      const transferables = collectRegionTransferableBuffers(state);
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(completeMsg, transferables);
+    }
   } catch (err) {
     if (err instanceof PipelineCancelledError) {
       const cancelMsg: WorkerCancelledMessage = { type: 'cancelled', requestId: reqId };

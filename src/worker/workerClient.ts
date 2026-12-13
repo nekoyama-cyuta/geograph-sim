@@ -1,14 +1,24 @@
 import type { PipelineProgress } from '../sim-core/pipeline/planetPipeline';
+import type { RegionGridState, RegionRequest } from '../sim-core/region/types';
 import type {
   ErosionConfig,
   PlanetGridState,
   PlanetPhysicsConfig,
   PlanetRunParams,
 } from '../sim-core/worldview/types';
-import type { WorkerResponseMessage, WorkerRunRequest } from './sim.worker';
+import type {
+  WorkerResponseMessage,
+  WorkerRunRegionRequest,
+  WorkerRunRequest,
+} from './sim.worker';
 
 export interface WorkerRunResult {
   readonly state: PlanetGridState;
+  readonly elapsedMs: number;
+}
+
+export interface WorkerRegionResult {
+  readonly state: RegionGridState;
   readonly elapsedMs: number;
 }
 
@@ -19,6 +29,14 @@ export interface SimWorkerClient {
     physicsOverrides?: Partial<PlanetPhysicsConfig>;
     erosionOverrides?: Partial<ErosionConfig>;
   }): Promise<WorkerRunResult>;
+  runRegion(args: {
+    planet: PlanetGridState;
+    planetSubdivisionLevel: number;
+    worldviewId: string;
+    physicsOverrides?: Partial<PlanetPhysicsConfig>;
+    erosionOverrides?: Partial<ErosionConfig>;
+    regionRequest: RegionRequest;
+  }): Promise<WorkerRegionResult>;
   cancel(): void;
   onProgress(cb: (progress: PipelineProgress) => void): () => void;
   dispose(): void;
@@ -28,7 +46,7 @@ export function createSimWorkerClient(): SimWorkerClient {
   let worker: Worker | null = null;
   let nextRequestId = 1;
   let currentRequestId = 0;
-  let pendingResolve: ((res: WorkerRunResult) => void) | null = null;
+  let pendingResolve: ((res: unknown) => void) | null = null;
   let pendingReject: ((err: Error) => void) | null = null;
   const progressListeners = new Set<(p: PipelineProgress) => void>();
 
@@ -38,12 +56,16 @@ export function createSimWorkerClient(): SimWorkerClient {
       if (w !== worker) return;
       const msg = event.data;
       if (msg.requestId !== currentRequestId) {
-        // Ignore stale messages from superseded or cancelled jobs
         return;
       }
       if (msg.type === 'progress') {
         for (const cb of progressListeners) cb(msg.progress);
       } else if (msg.type === 'complete') {
+        const resolve = pendingResolve;
+        pendingResolve = null;
+        pendingReject = null;
+        resolve?.({ state: msg.state, elapsedMs: msg.elapsedMs });
+      } else if (msg.type === 'regionComplete') {
         const resolve = pendingResolve;
         pendingResolve = null;
         pendingReject = null;
@@ -62,10 +84,27 @@ export function createSimWorkerClient(): SimWorkerClient {
     };
     w.onerror = (e) => {
       if (w !== worker) return;
+      const detail = e.message?.trim();
+      w.terminate();
+      worker = null;
       const reject = pendingReject;
       pendingResolve = null;
       pendingReject = null;
-      reject?.(new Error(e.message || 'Worker runtime error'));
+      reject?.(
+        new Error(
+          detail ||
+            'Worker の読み込みまたは実行に失敗しました（開発サーバーが起動中か確認して再読込してください）',
+        ),
+      );
+    };
+    w.onmessageerror = () => {
+      if (w !== worker) return;
+      w.terminate();
+      worker = null;
+      const reject = pendingReject;
+      pendingResolve = null;
+      pendingReject = null;
+      reject?.(new Error('Worker メッセージのデシリアライズに失敗しました'));
     };
     return w;
   };
@@ -85,7 +124,6 @@ export function createSimWorkerClient(): SimWorkerClient {
 
   return {
     run(args) {
-      // Cancel any in-flight generation by terminating & respawning worker so heavy L7 loops abort immediately
       if (pendingReject) {
         resetWorker();
       }
@@ -96,7 +134,7 @@ export function createSimWorkerClient(): SimWorkerClient {
       currentRequestId = reqId;
 
       return new Promise<WorkerRunResult>((resolve, reject) => {
-        pendingResolve = resolve;
+        pendingResolve = resolve as (res: unknown) => void;
         pendingReject = reject;
         const req: WorkerRunRequest = {
           type: 'run',
@@ -110,9 +148,39 @@ export function createSimWorkerClient(): SimWorkerClient {
       });
     },
 
+    runRegion(args) {
+      if (pendingReject) {
+        resetWorker();
+      }
+      if (!worker) {
+        worker = spawnWorker();
+      }
+      const reqId = nextRequestId++;
+      currentRequestId = reqId;
+
+      return new Promise<WorkerRegionResult>((resolve, reject) => {
+        pendingResolve = resolve as (res: unknown) => void;
+        pendingReject = reject;
+        const req: WorkerRunRegionRequest = {
+          type: 'runRegion',
+          requestId: reqId,
+          planet: args.planet,
+          planetSubdivisionLevel: args.planetSubdivisionLevel,
+          worldviewId: args.worldviewId,
+          physicsOverrides: args.physicsOverrides,
+          erosionOverrides: args.erosionOverrides,
+          regionRequest: args.regionRequest,
+        };
+        worker!.postMessage(req);
+      });
+    },
+
     cancel() {
       currentRequestId = 0;
-      resetWorker();
+      // Only terminate if a job is actually in-flight; keep warm idle worker & cached grids alive
+      if (pendingReject) {
+        resetWorker();
+      }
     },
 
     onProgress(cb) {
