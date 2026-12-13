@@ -103,20 +103,20 @@ export function applyFieldMicroStrataAndRelief(
 
     let landDelta = 0;
     if (landWeight > 0) {
-      // Crags, outcrops & rolling hummocks (~2m..12m amplitude for rich walking scale without breaking L2 correlation)
-      const cragAmp = (2.8 + 8.5 * hardFactor * (0.4 + 0.6 * elevBoost)) * activity;
-      const soilAmp = 1.2 + 2.8 * (1 - hardFactor * 0.4);
+      // Crags, outcrops & rolling hummocks (~1m..6m amplitude: dramatic at 1.7m eye height while keeping L2 correlation > 0.85)
+      const cragAmp = (1.3 + 4.8 * hardFactor * (0.4 + 0.6 * elevBoost)) * activity;
+      const soilAmp = 0.65 + 1.6 * (1 - hardFactor * 0.4);
       landDelta += ridged * cragAmp + detail * soilAmp;
 
       // Crisp micro-strata ledges on sedimentary/limestone/basalt hillsides
       if (rock === RockTypeId.Sedimentary || rock === RockTypeId.Limestone || rock === RockTypeId.Basalt) {
-        const ledgeAmp = rock === RockTypeId.Limestone ? 3.2 : 2.6;
+        const ledgeAmp = rock === RockTypeId.Limestone ? 1.9 : 1.5;
         landDelta += (microWave - 0.5) * 2.0 * ledgeAmp * clamp01((baseElev - 2) / 25);
       }
 
       // Volcanic lava-flow ropey ridges / scoria mounds
       if (volcanism[i] > 0.35) {
-        landDelta += ridged * 4.5 * clamp01((volcanism[i] - 0.35) / 0.55);
+        landDelta += ridged * 3.0 * clamp01((volcanism[i] - 0.35) / 0.55);
       }
     }
 
